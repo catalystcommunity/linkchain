@@ -1,7 +1,8 @@
 # The one CI job of linkchain: tools/check.sh (gofmt, go vet, go test for
-# the root module and each tools/ module). The job name is the status name
-# on the commit.
-name: "Reactorcide Checks"
+# the root module and each tools/ module). The job name has the form
+# <repo>-<job>. The job name is not the status name: Reactorcide posts the
+# "Reactorcide Checks" status itself, as the sum of all jobs of an event.
+name: "linkchain-checks"
 description: "gofmt, go vet, and go test (tools/check.sh)"
 
 triggers:
@@ -9,6 +10,7 @@ triggers:
     - push
     - pull_request_opened
     - pull_request_updated
+  branches: [main]
 
 job:
   image: "golang:1.27-bookworm"
@@ -16,3 +18,7 @@ job:
   # revision. check.sh changes to the root of its own checkout.
   command: 'sh -eu -c ''cd "${REACTORCIDE_CODE_DIR:-/job/src}" && sh tools/check.sh'''
   timeout: 1800
+  priority: 10
+
+run_local:
+  user: host
