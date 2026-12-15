@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/catalystcommunity/linkchain/internal/token"
 )
@@ -18,8 +19,10 @@ func command(args []string, stdout, stderr io.Writer) error {
 		return grantRole(args[1:], stdout, stderr)
 	case "allow-domain":
 		return allowDomain(args[1:], stdout, stderr)
+	case "import-magi":
+		return importMagi(args[1:], stdout, stderr, os.Getenv)
 	}
-	return fmt.Errorf("unknown command %q (commands: keygen, grant-role, allow-domain)", args[0])
+	return fmt.Errorf("unknown command %q (commands: keygen, grant-role, allow-domain, import-magi)", args[0])
 }
 
 // keygen writes a new signing key to a new key file of mode 600 and prints
