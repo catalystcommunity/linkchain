@@ -42,6 +42,32 @@ The script does these checks:
 The script stops at the first failure. When all checks pass, it writes
 `ALL CHECKS PASSED` and exits with status 0.
 
+## CI
+
+Reactorcide runs the job `linkchain-checks`
+(`.reactorcide/jobs/checks.yaml`) for each push to `main` and for each
+pull request to `main`. Reactorcide starts each job through `runnerlib`, so
+the job uses the image
+`containers.catalystsquad.com/public/reactorcide/runnerbase:latest`.
+
+The job runs `.reactorcide/jobs/scripts/checks.sh`. The script does these
+steps:
+
+1. It installs PostgreSQL with `apt-get` when PostgreSQL is not installed.
+   It puts the `bin` directory of PostgreSQL on `PATH`.
+2. When the job runs as root, the script runs the checks as the user
+   `runner`, because `initdb` does not run as root.
+3. It writes the Go version. Go uses `GOTOOLCHAIN=auto`, so the job gets
+   the Go version of `go.mod`.
+4. It runs `tools/check.sh` of the code under test (`/job/src`) with
+   `TEST_DB=1`. Thus the database tests run. If PostgreSQL does not start,
+   the job fails.
+
+The job file and `checks.sh` come from the CI definition of the base
+branch (`/job/ci`). Magi pull requests also get the CI definition of
+`main`. Thus a change to the job has an effect only after the change is
+on `main`.
+
 ## Client modules
 
 Two Go modules in this repository are for the programs that use linkchain

@@ -1,9 +1,10 @@
 # The one CI job of linkchain: tools/check.sh (gofmt, go vet, go test for
-# the root module and each tools/ module). The job name has the form
-# <repo>-<job>. The job name is not the status name: Reactorcide posts the
-# "Reactorcide Checks" status itself, as the sum of all jobs of an event.
+# the root module and each tools/ module) with the database tests. The job
+# name has the form <repo>-<job>. The job name is not the status name:
+# Reactorcide posts the "Reactorcide Checks" status itself, as the sum of
+# all jobs of an event.
 name: "linkchain-checks"
-description: "gofmt, go vet, and go test (tools/check.sh)"
+description: "gofmt, go vet, and go test with the database tests (tools/check.sh)"
 
 triggers:
   events:
@@ -13,10 +14,14 @@ triggers:
   branches: [main]
 
 job:
-  image: "golang:1.27-bookworm"
-  # Run the check.sh of the source checkout, which is the triggering
-  # revision. check.sh changes to the root of its own checkout.
-  command: 'sh -eu -c ''cd "${REACTORCIDE_CODE_DIR:-/job/src}" && sh tools/check.sh'''
+  # Reactorcide starts each job through runnerlib, which only the
+  # runnerbase image has. /job/ci is the checkout of this CI definition
+  # (the base branch); /job/src (REACTORCIDE_CODE_DIR) is the code under
+  # test. checks.sh installs PostgreSQL and runs tools/check.sh of
+  # /job/src with TEST_DB=1.
+  image: "containers.catalystsquad.com/public/reactorcide/runnerbase:latest"
+  working_dir: "/job"
+  command: "runnerlib run --job-command 'bash /job/ci/.reactorcide/jobs/scripts/checks.sh'"
   timeout: 1800
   priority: 10
 

@@ -389,8 +389,8 @@ func TestDispatchgenIsAToolsModule(t *testing.T) {
 	}
 }
 
-// ciJob reads the fields of the one Reactorcide job of the repository.
-func ciJob(t *testing.T) map[string]string {
+// ciJobFile is the path of the one Reactorcide job of the repository.
+func ciJobFile(t *testing.T) string {
 	t.Helper()
 	jobs, err := filepath.Glob(filepath.Join("..", ".reactorcide", "jobs", "*.yaml"))
 	if err != nil {
@@ -399,7 +399,13 @@ func ciJob(t *testing.T) map[string]string {
 	if len(jobs) != 1 {
 		t.Fatalf("Reactorcide jobs = %v, want one", jobs)
 	}
-	b, err := os.ReadFile(jobs[0])
+	return jobs[0]
+}
+
+// ciJob reads the fields of the one Reactorcide job of the repository.
+func ciJob(t *testing.T) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(ciJobFile(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,51 +426,302 @@ func ciJob(t *testing.T) map[string]string {
 	return fields
 }
 
+// The job runs in the runnerbase image, the only image with runnerlib, with
+// the triggers and the timeout of the job.
 func TestCIJob(t *testing.T) {
 	job := ciJob(t)
-	if job["name"] != "linkchain-checks" {
-		t.Fatalf("name = %q, want %q", job["name"], "linkchain-checks")
+	for _, f := range []struct{ key, want string }{
+		{"name", "linkchain-checks"},
+		{"image", "containers.catalystsquad.com/public/reactorcide/runnerbase:latest"},
+		{"working_dir", "/job"},
+		{"command", "runnerlib run --job-command 'bash /job/ci/.reactorcide/jobs/scripts/checks.sh'"},
+		{"branches", "[main]"},
+		{"timeout", "1800"},
+		{"priority", "10"},
+		{"user", "host"},
+	} {
+		if job[f.key] != f.want {
+			t.Errorf("%s = %q, want %q", f.key, job[f.key], f.want)
+		}
 	}
-	if job["image"] != "golang:1.27-bookworm" {
-		t.Fatalf("image = %q, want golang:1.27-bookworm", job["image"])
+	b, err := os.ReadFile(ciJobFile(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if job["branches"] != "[main]" {
-		t.Fatalf("branches = %q, want [main]", job["branches"])
-	}
-	if job["priority"] != "10" {
-		t.Fatalf("priority = %q, want 10", job["priority"])
-	}
-	if job["user"] != "host" {
-		t.Fatalf("run_local user = %q, want host", job["user"])
+	for _, want := range []string{
+		"\n    - push\n", "\n    - pull_request_opened\n", "\n    - pull_request_updated\n",
+		"The job name is not the status name",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("the job file has no %q", want)
+		}
 	}
 }
 
-// The command of the CI job runs check.sh of the source checkout, not a
-// check.sh in the directory where the job starts, and gives its exit status.
-func TestCIJobRunsCheckOfSourceCheckout(t *testing.T) {
+// checksScript is the path in this repository of the script that the job
+// command runs from /job/ci, the checkout of the CI definition.
+func checksScript(t *testing.T) string {
+	t.Helper()
 	command := ciJob(t)["command"]
-	if command == "" {
-		t.Fatal("the job has no command")
+	const prefix, suffix = "runnerlib run --job-command 'bash /job/ci/", "'"
+	if !strings.HasPrefix(command, prefix) || !strings.HasSuffix(command, suffix) {
+		t.Fatalf("command = %q, want %s<script>%s", command, prefix, suffix)
 	}
-	run := func(src string) (int, string) {
-		jobDir := t.TempDir()
-		writeFile(t, filepath.Join(jobDir, "tools", "check.sh"), "#!/bin/sh\necho WRONG CHECKOUT\nexit 3\n")
-		cmd := exec.Command("/bin/sh", "-c", command)
-		cmd.Dir = jobDir
-		cmd.Env = append(os.Environ(), "GOWORK=off", "REACTORCIDE_CODE_DIR="+src)
-		return runCmd(t, cmd)
+	script := filepath.Join("..", filepath.FromSlash(strings.TrimSuffix(strings.TrimPrefix(command, prefix), suffix)))
+	if !isFile(script) {
+		t.Fatalf("the job command runs %s, which is not in the repository", script)
 	}
+	abs, err := filepath.Abs(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}
 
-	code, out := run(repo(t))
-	if code != 0 || !strings.Contains(out, "ALL CHECKS PASSED") || strings.Contains(out, "WRONG CHECKOUT") {
-		t.Fatalf("good checkout: exit %d:\n%s", code, out)
-	}
+// ciEnv is a fake runnerbase for the CI script: stubs of id, sudo, apt-get,
+// getent, useradd, chown and runuser that write each call to a log, a
+// PostgreSQL directory that apt-get fills, a job directory with a wrong
+// tools/check.sh, and a source checkout.
+type ciEnv struct {
+	stubs, state, log, pgLib, home, runnerHome, jobDir, code string
+}
 
-	bad := repo(t)
-	writeFile(t, filepath.Join(bad, "main_test.go"), failTest)
-	code, out = run(bad)
-	if code == 0 || !strings.Contains(out, "broken on purpose") || strings.Contains(out, "WRONG CHECKOUT") {
-		t.Fatalf("bad checkout: exit %d, want a failure of its test:\n%s", code, out)
+func newCIEnv(t *testing.T, home string) *ciEnv {
+	t.Helper()
+	realID, err := exec.LookPath("id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &ciEnv{stubs: t.TempDir(), state: t.TempDir(), pgLib: t.TempDir(), home: home,
+		runnerHome: filepath.Join(t.TempDir(), "runner"), jobDir: t.TempDir(), code: t.TempDir()}
+	e.log = filepath.Join(e.state, "log")
+	stubs := map[string]string{
+		"id":   "if [ $# = 1 ] && [ \"$1\" = -u ]; then echo \"$FAKE_UID\"; else exec " + strconv.Quote(realID) + " \"$@\"; fi\n",
+		"sudo": "echo \"sudo $*\" >>\"$CI_LOG\"\nexec env \"$@\"\n",
+		"apt-get": "echo \"apt-get $* (DEBIAN_FRONTEND=$DEBIAN_FRONTEND)\" >>\"$CI_LOG\"\n" +
+			"case \" $* \" in *\" install \"*\" postgresql \"*) ;; *) exit 0 ;; esac\n" +
+			"[ -z \"$FAKE_APT_EMPTY\" ] || exit 0\n" +
+			"mkdir -p \"$POSTGRESQL_LIB_DIR/17/bin\"\n" +
+			"for f in initdb pg_ctl; do printf '#!/bin/sh\\nexit 0\\n' >\"$POSTGRESQL_LIB_DIR/17/bin/$f\"; chmod +x \"$POSTGRESQL_LIB_DIR/17/bin/$f\"; done\n",
+		"getent": "[ \"$1 $2\" = \"passwd runner\" ] && [ -f \"$CI_STATE/runner\" ] || exit 2\n" +
+			"echo \"runner:x:1001:1001::$FAKE_RUNNER_HOME:/bin/bash\"\n",
+		"useradd": "echo \"useradd $*\" >>\"$CI_LOG\"\ntouch \"$CI_STATE/runner\"\n",
+		"chown":   "echo \"chown $*\" >>\"$CI_LOG\"\n",
+		"runuser": "echo \"runuser $1 $2 $3\" >>\"$CI_LOG\"\n[ \"$1 $2 $3\" = \"-u runner --\" ] || exit 2\nshift 3\nexec \"$@\"\n",
+	}
+	for name, body := range stubs {
+		writeFile(t, filepath.Join(e.stubs, name), "#!/bin/sh\n"+body)
+		if err := os.Chmod(filepath.Join(e.stubs, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(e.jobDir, "tools", "check.sh"), "#!/bin/sh\necho WRONG CHECKOUT\nexit 3\n")
+	return e
+}
+
+// addPostgres puts stub initdb and pg_ctl in POSTGRESQL_LIB_DIR/version/bin.
+func (e *ciEnv) addPostgres(t *testing.T, version string) {
+	t.Helper()
+	for _, name := range []string{"initdb", "pg_ctl"} {
+		p := filepath.Join(e.pgLib, version, "bin", name)
+		writeFile(t, p, "#!/bin/sh\nexit 0\n")
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// run runs the CI script as the job does, with bash in the job directory.
+// It gives the exit status, the output, and the log of the stubs.
+func (e *ciEnv) run(t *testing.T, env ...string) (int, string, string) {
+	t.Helper()
+	cmd := exec.Command("bash", checksScript(t))
+	cmd.Dir = e.jobDir
+	cmd.Env = append(checkEnv(e.stubs,
+		"HOME="+e.home, "CI_LOG="+e.log, "CI_STATE="+e.state, "FAKE_UID=1000",
+		"FAKE_RUNNER_HOME="+e.runnerHome, "POSTGRESQL_LIB_DIR="+e.pgLib,
+		"REACTORCIDE_CODE_DIR="+e.code, "GOTOOLCHAIN=local", "GOFLAGS=-modcacherw"), env...)
+	code, out := runCmd(t, cmd)
+	log, err := os.ReadFile(e.log)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return code, out, string(log)
+}
+
+// envCheck is a tools/check.sh of the source checkout that writes the
+// environment that the CI script gives it.
+const envCheck = `#!/bin/sh
+echo SOURCE CHECKOUT
+echo "PWD=$(pwd)"
+echo "HOME=$HOME"
+echo "GOPATH=$GOPATH"
+echo "GOMODCACHE=$GOMODCACHE"
+echo "GOCACHE=$GOCACHE"
+echo "GOTOOLCHAIN=$GOTOOLCHAIN"
+echo "TEST_DB=$TEST_DB"
+echo "INITDB=$(command -v initdb)"
+echo "PG_CTL=$(command -v pg_ctl)"
+`
+
+// The CI script installs PostgreSQL when it is absent (with sudo apt-get
+// when it is not root, with apt-get when it is root), runs the checks as
+// the user runner when it is root, and runs tools/check.sh of the source
+// checkout with TEST_DB=1, GOTOOLCHAIN=auto, the Go directories in the HOME
+// of the user of the checks, and the bin directory of the highest
+// PostgreSQL version first on PATH.
+func TestCIChecksScript(t *testing.T) {
+	cases := []struct {
+		name     string
+		uid      string
+		runner   bool     // the user runner exists
+		versions []string // PostgreSQL versions before the script runs
+		bin      string   // the version of initdb and pg_ctl on PATH
+		root     bool     // the checks run as runner
+		log      []string // in the log of the stubs
+		notLog   []string // not in the log of the stubs
+	}{
+		{"user, no PostgreSQL", "1000", false, nil, "17", false,
+			[]string{
+				"sudo DEBIAN_FRONTEND=noninteractive apt-get -q update\napt-get -q update (DEBIAN_FRONTEND=noninteractive)\n",
+				"sudo DEBIAN_FRONTEND=noninteractive apt-get -q -y install --no-install-recommends postgresql\n" +
+					"apt-get -q -y install --no-install-recommends postgresql (DEBIAN_FRONTEND=noninteractive)\n",
+			},
+			[]string{"useradd", "chown", "runuser"}},
+		{"user, PostgreSQL installed", "1000", false, []string{"9.6", "18", "15"}, "18", false,
+			nil, []string{"apt-get", "sudo", "useradd", "chown", "runuser"}},
+		{"root, no runner, no PostgreSQL", "0", false, nil, "17", true,
+			[]string{
+				"apt-get -q update (DEBIAN_FRONTEND=noninteractive)\n",
+				"apt-get -q -y install --no-install-recommends postgresql (DEBIAN_FRONTEND=noninteractive)\n",
+				"useradd --create-home --shell /bin/bash runner\n",
+			},
+			[]string{"sudo"}},
+		{"root, runner exists, PostgreSQL installed", "0", true, []string{"16"}, "16", true,
+			nil, []string{"apt-get", "sudo", "useradd"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCIEnv(t, t.TempDir())
+			writeFile(t, filepath.Join(e.code, "tools", "check.sh"), envCheck)
+			for _, v := range tc.versions {
+				e.addPostgres(t, v)
+			}
+			// A version directory without initdb is not a PostgreSQL.
+			if err := os.MkdirAll(filepath.Join(e.pgLib, "99", "bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.runner {
+				writeFile(t, filepath.Join(e.state, "runner"), "")
+			}
+			code, out, log := e.run(t, "FAKE_UID="+tc.uid)
+			if code != 0 {
+				t.Fatalf("exit %d, want 0:\nlog:\n%s\noutput:\n%s", code, log, out)
+			}
+			home := e.home
+			if tc.root {
+				home = e.runnerHome
+			}
+			bin := filepath.Join(e.pgLib, tc.bin, "bin")
+			for _, want := range []string{
+				"PostgreSQL: " + bin + "\n",
+				"go version: go version go1.",
+				"SOURCE CHECKOUT\nPWD=" + e.code + "\n",
+				"\nHOME=" + home + "\n",
+				"\nGOPATH=" + filepath.Join(home, "go") + "\n",
+				"\nGOMODCACHE=" + filepath.Join(home, "go", "pkg", "mod") + "\n",
+				"\nGOCACHE=" + filepath.Join(home, ".cache", "go-build") + "\n",
+				"\nGOTOOLCHAIN=auto\n",
+				"\nTEST_DB=1\n",
+				"\nINITDB=" + filepath.Join(bin, "initdb") + "\n",
+				"\nPG_CTL=" + filepath.Join(bin, "pg_ctl") + "\n",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output has no %q:\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, "WRONG CHECKOUT") {
+				t.Errorf("the script ran tools/check.sh of the job directory:\n%s", out)
+			}
+			wantLog := tc.log
+			if tc.root {
+				wantLog = append(wantLog, "chown runner: "+e.runnerHome+"\n", "chown -R runner: "+e.code+"\n", "runuser -u runner --\n")
+				if !isDir(e.runnerHome) {
+					t.Errorf("the home directory %s of runner does not exist", e.runnerHome)
+				}
+			}
+			for _, want := range wantLog {
+				if !strings.Contains(log, want) {
+					t.Errorf("log has no %q:\n%s", want, log)
+				}
+			}
+			for _, bad := range tc.notLog {
+				if strings.Contains(log, bad) {
+					t.Errorf("log has %q:\n%s", bad, log)
+				}
+			}
+		})
+	}
+}
+
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
+// The CI script fails, and does not run the checks, when the install of
+// postgresql gives no initdb and pg_ctl.
+func TestCIChecksScriptNoPostgres(t *testing.T) {
+	e := newCIEnv(t, t.TempDir())
+	writeFile(t, filepath.Join(e.code, "tools", "check.sh"), envCheck)
+	code, out, log := e.run(t, "FAKE_APT_EMPTY=1")
+	if code == 0 || !strings.Contains(out, "FAIL: no initdb and pg_ctl in "+e.pgLib+"/*/bin after the install of postgresql") {
+		t.Fatalf("exit %d, want a failure for no PostgreSQL:\n%s", code, out)
+	}
+	if !strings.Contains(log, "apt-get -q -y install --no-install-recommends postgresql") {
+		t.Fatalf("log has no install of postgresql:\n%s", log)
+	}
+	if strings.Contains(out, "SOURCE CHECKOUT") {
+		t.Fatalf("the checks ran:\n%s", out)
+	}
+}
+
+// With the real tools/check.sh of the source checkout, the database tests
+// run in CI, and a PostgreSQL that does not start fails the job: they do
+// not skip.
+func TestCIChecksScriptRunsDatabaseTests(t *testing.T) {
+	home := t.TempDir() // one Go cache for both runs
+	for _, tc := range []struct {
+		name   string
+		testDB string
+		pass   bool
+		want   []string
+	}{
+		{"PostgreSQL starts", testDBStub, true,
+			[]string{"database tests: run (TEST_DB=1, throwaway PostgreSQL)\n", "TEST-DB RAN", "ALL CHECKS PASSED"}},
+		{"PostgreSQL does not start", testDBFail, false,
+			[]string{"database tests: run (TEST_DB=1, throwaway PostgreSQL)\n", "found no free port from 55500 up"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCIEnv(t, home)
+			e.code = repo(t)
+			writeFile(t, filepath.Join(e.code, "tools", "test-db.sh"), tc.testDB)
+			writeFile(t, filepath.Join(e.code, "db_test.go"), dbTest("postgres://stub"))
+			e.addPostgres(t, "18")
+			code, out, _ := e.run(t)
+			if (code == 0) != tc.pass {
+				t.Fatalf("exit %d, want pass %v:\n%s", code, tc.pass, out)
+			}
+			if strings.Contains(out, "ALL CHECKS PASSED") != tc.pass || strings.Contains(out, "database tests: skipped") ||
+				strings.Contains(out, "WRONG CHECKOUT") {
+				t.Fatalf("output:\n%s", out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Fatalf("output has no %q:\n%s", want, out)
+				}
+			}
+		})
 	}
 }
 
