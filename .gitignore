@@ -1,0 +1,19 @@
+# Binaries
+/linkchain
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Test outputs
+*.test
+*.out
+coverage.*
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Editors and OS
+*.swp
+.DS_Store
