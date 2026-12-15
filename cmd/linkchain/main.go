@@ -1,9 +1,11 @@
 // Command linkchain is the linkchain server. This is the skeleton: it serves
-// only GET /healthz.
+// only GET /healthz. "linkchain keygen --alg ML-DSA-44|EdDSA --out FILE"
+// writes a new signing key file and prints its kid.
 package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,6 +19,13 @@ import (
 const defaultListen = ":8080"
 
 func main() {
+	if len(os.Args) > 1 {
+		if err := command(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, "linkchain:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signalContext()
 	defer stop()
