@@ -112,3 +112,94 @@ func TestCheckFails(t *testing.T) {
 		})
 	}
 }
+
+// The repository has the dispatchgen module in tools/, so check.sh vets
+// and tests it.
+func TestDispatchgenIsAToolsModule(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("dispatchgen", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(b), "module github.com/catalystcommunity/linkchain/tools/dispatchgen\n") {
+		t.Fatalf("tools/dispatchgen/go.mod:\n%s", b)
+	}
+	if !strings.Contains(string(b), "\ngo 1.27.0\n") {
+		t.Fatalf("tools/dispatchgen/go.mod has no go 1.27.0:\n%s", b)
+	}
+}
+
+// ciJob reads the fields of the one Reactorcide job of the repository.
+func ciJob(t *testing.T) map[string]string {
+	t.Helper()
+	jobs, err := filepath.Glob(filepath.Join("..", ".reactorcide", "jobs", "*.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("Reactorcide jobs = %v, want one", jobs)
+	}
+	b, err := os.ReadFile(jobs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), ": ")
+		if !ok || strings.HasPrefix(key, "#") {
+			continue
+		}
+		switch {
+		case len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"':
+			value = value[1 : len(value)-1]
+		case len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'':
+			value = strings.ReplaceAll(value[1:len(value)-1], "''", "'")
+		}
+		fields[key] = value
+	}
+	return fields
+}
+
+func TestCIJob(t *testing.T) {
+	job := ciJob(t)
+	if job["name"] != "Reactorcide Checks" {
+		t.Fatalf("name = %q, want %q", job["name"], "Reactorcide Checks")
+	}
+	if job["image"] != "golang:1.27-bookworm" {
+		t.Fatalf("image = %q, want golang:1.27-bookworm", job["image"])
+	}
+}
+
+// The command of the CI job runs check.sh of the source checkout, not a
+// check.sh in the directory where the job starts, and gives its exit status.
+func TestCIJobRunsCheckOfSourceCheckout(t *testing.T) {
+	command := ciJob(t)["command"]
+	if command == "" {
+		t.Fatal("the job has no command")
+	}
+	run := func(src string) (int, string) {
+		jobDir := t.TempDir()
+		writeFile(t, filepath.Join(jobDir, "tools", "check.sh"), "#!/bin/sh\necho WRONG CHECKOUT\nexit 3\n")
+		cmd := exec.Command("/bin/sh", "-c", command)
+		cmd.Dir = jobDir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "REACTORCIDE_CODE_DIR="+src)
+		out, err := cmd.CombinedOutput()
+		if ee, ok := err.(*exec.ExitError); ok {
+			return ee.ExitCode(), string(out)
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return 0, string(out)
+	}
+
+	code, out := run(repo(t))
+	if code != 0 || !strings.Contains(out, "ALL CHECKS PASSED") || strings.Contains(out, "WRONG CHECKOUT") {
+		t.Fatalf("good checkout: exit %d:\n%s", code, out)
+	}
+
+	bad := repo(t)
+	writeFile(t, filepath.Join(bad, "main_test.go"), failTest)
+	code, out = run(bad)
+	if code == 0 || !strings.Contains(out, "broken on purpose") || strings.Contains(out, "WRONG CHECKOUT") {
+		t.Fatalf("bad checkout: exit %d, want a failure of its test:\n%s", code, out)
+	}
+}
