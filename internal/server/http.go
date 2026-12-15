@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,11 +17,13 @@ import (
 	"github.com/catalystcommunity/linkchain/internal/linkkeys"
 	"github.com/catalystcommunity/linkchain/internal/rpc"
 	"github.com/catalystcommunity/linkchain/internal/store"
+	"github.com/catalystcommunity/linkchain/internal/token"
 )
 
 // Handler gives the routes of linkchain: the TokenService and the
-// AdminService at /rpc/, and /login/start and /login/callback. Each request
-// has a body of at most MaxBody bytes.
+// AdminService at /rpc/, /login/start and /login/callback, and the key
+// routes GET /jwks/<audience>.json and GET /.well-known/jwks.json. Each
+// request has a body of at most MaxBody bytes.
 func (s *Service) Handler() http.Handler {
 	rs := &rpc.Server{
 		Verifier: verifier{s},
@@ -36,7 +39,61 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("GET /login/start", s.startPage)
 	m.HandleFunc("POST /login/start", s.startPost)
 	m.HandleFunc("GET /login/callback", s.callback)
+	m.HandleFunc("GET /jwks/{file}", s.audienceJWKS)
+	m.HandleFunc("GET /.well-known/jwks.json", s.wellKnownJWKS)
 	return limitBody(s.withClientIP(m))
+}
+
+// JWKSMaxAge is the Cache-Control max-age of the key routes (section 4.3).
+const JWKSMaxAge = 300
+
+// audienceJWKS serves GET /jwks/<audience>.json: the public keys of the
+// algorithm of the audience only (section 4.3). An ML-DSA audience gets all
+// ML-DSA-44 keys; an EdDSA audience gets only the EdDSA keys of that
+// audience. An unknown audience is 404.
+func (s *Service) audienceJWKS(w http.ResponseWriter, r *http.Request) {
+	name, ok := strings.CutSuffix(r.PathValue("file"), ".json")
+	if !ok || name == "" {
+		writeError(w, rpc.NotFound("not found"))
+		return
+	}
+	a, err := s.cfg.DB.GetAudience(r.Context(), name)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, rpc.NotFound("unknown_audience: %q is not an audience", name))
+		return
+	}
+	if err != nil {
+		s.log().Error("jwks", "aud", name, "err", err)
+		writeError(w, rpc.Unavailable("the audiences are not available"))
+		return
+	}
+	s.writeJWKS(w, s.audienceKeys(a.Name, a.Alg))
+}
+
+// wellKnownJWKS serves GET /.well-known/jwks.json: the ML-DSA-44 keys only.
+func (s *Service) wellKnownJWKS(w http.ResponseWriter, _ *http.Request) {
+	s.writeJWKS(w, s.mldsaKeys())
+}
+
+// writeJWKS writes a JWK set of the public keys: each key with alg, kid, and
+// use "sig", and no private member (token.Key.PublicJWK).
+func (s *Service) writeJWKS(w http.ResponseWriter, keys []*token.Key) {
+	set := struct {
+		Keys []json.RawMessage `json:"keys"`
+	}{Keys: []json.RawMessage{}}
+	for _, k := range keys {
+		b, err := k.PublicJWK()
+		if err != nil {
+			s.log().Error("jwks", "kid", k.KID(), "err", err)
+			writeError(w, rpc.Errorf(http.StatusInternalServerError, "internal error"))
+			return
+		}
+		set.Keys = append(set.Keys, b)
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "max-age="+strconv.Itoa(JWKSMaxAge))
+	json.NewEncoder(w).Encode(set)
 }
 
 func writeError(w http.ResponseWriter, e *rpc.Error) {

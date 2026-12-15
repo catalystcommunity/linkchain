@@ -71,13 +71,7 @@ func (s *Service) verify(ctx context.Context, raw string) (token.Claims, error) 
 		}
 		cfg.Alg = a.Alg
 	}
-	for _, k := range s.cfg.Keys {
-		// An ML-DSA key signs for all ML-DSA audiences. An EdDSA key signs
-		// for the one audience that LINKCHAIN_SIGNING_KIDS names for it.
-		if k.Alg() == cfg.Alg && (k.Alg() == token.MLDSA44 || s.cfg.SigningKIDs[aud] == k.KID()) {
-			cfg.Keys = append(cfg.Keys, k.Public())
-		}
-	}
+	cfg.Keys = s.audienceKeys(aud, cfg.Alg)
 	c, err := token.Verify(raw, cfg)
 	if err != nil {
 		return token.Claims{}, fmt.Errorf("credential_invalid: %w", err)
@@ -98,6 +92,22 @@ func (s *Service) verify(ctx context.Context, raw string) (token.Claims, error) 
 		}
 	}
 	return c, nil
+}
+
+// audienceKeys gives the public keys of the audience aud of the algorithm
+// alg (section 4.3): for ML-DSA-44 all ML-DSA-44 keys, which sign for all
+// ML-DSA audiences; for EdDSA every EdDSA key whose linkchain_aud is aud,
+// the active one and the earlier ones, so a token of an earlier key still
+// verifies after a rotation. The server's verifier and the JWKS of the
+// audience use the same keys.
+func (s *Service) audienceKeys(aud, alg string) []*token.Key {
+	var out []*token.Key
+	for _, k := range s.cfg.Keys {
+		if k.Alg() == alg && (alg == token.MLDSA44 || k.Audience() == aud) {
+			out = append(out, k.Public())
+		}
+	}
+	return out
 }
 
 // peeked are claims read before the signature is checked.

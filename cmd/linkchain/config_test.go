@@ -71,6 +71,9 @@ func TestLoadConfigAllVariables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if ed, err = ed.ForAudience("nats"); err != nil {
+		t.Fatal(err)
+	}
 	if err := token.WriteKeyFile(filepath.Join(env["LINKCHAIN_KEYS_DIR"], "nats.json"), ed); err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +93,7 @@ func TestLoadConfigAllVariables(t *testing.T) {
 	}
 	wantProxies := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.7/32"),
 		netip.MustParsePrefix("fd00::/8"), netip.MustParsePrefix("198.51.100.1/32")}
-	if c.listen != "127.0.0.1:9999" || len(c.signin.Keys) != 2 || c.signin.SigningKIDs["nats"] != ed.KID() ||
+	if c.listen != "127.0.0.1:9999" || len(c.signin.Keys) != 2 || c.signin.SigningKIDs["nats"] != ed.KID() || c.signin.Keys[1].Audience() != "nats" ||
 		c.signin.SessionIdle != 2*time.Hour || c.signin.SessionMax != 48*time.Hour || !reflect.DeepEqual(c.signin.TrustedProxies, wantProxies) {
 		t.Fatalf("config = %+v", c)
 	}
@@ -119,6 +122,20 @@ func TestLoadConfigErrors(t *testing.T) {
 		"bad key file": {func(env map[string]string) {
 			os.WriteFile(filepath.Join(env["LINKCHAIN_KEYS_DIR"], "bad.json"), []byte("{}"), 0o600)
 		}, "bad.json: token: JWK: unsupported key"},
+		"EdDSA key file with no audience": {func(env map[string]string) {
+			// A good Ed25519 JWK with no linkchain_aud: only the audience
+			// is missing.
+			ed, err := token.GenerateKey(token.EdDSA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := ed.MarshalJWK()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(filepath.Join(env["LINKCHAIN_KEYS_DIR"], "nats.json"), b, 0o600)
+			env["LINKCHAIN_SIGNING_KIDS"] += ",nats=" + ed.KID()
+		}, "nats.json: token: an EdDSA key file needs the member linkchain_aud"},
 		"signing kids without ML-DSA": {func(env map[string]string) { env["LINKCHAIN_SIGNING_KIDS"] = "nats=abc" }, "LINKCHAIN_SIGNING_KIDS: no ML-DSA-44=<kid> entry"},
 		"bad signing kids entry":      {func(env map[string]string) { env["LINKCHAIN_SIGNING_KIDS"] += ",nats" }, `LINKCHAIN_SIGNING_KIDS: entry "nats" is not NAME=KID`},
 		"signing kids twice":          {func(env map[string]string) { env["LINKCHAIN_SIGNING_KIDS"] += ",ML-DSA-44=x" }, "LINKCHAIN_SIGNING_KIDS: ML-DSA-44 comes twice"},
@@ -210,6 +227,17 @@ func TestRunServesSignIn(t *testing.T) {
 	who, err := api.NewTokenClient(rpc.NewClient(base, rpc.StaticToken(tok))).WhoAmI(ctx, api.WhoAmIRequest{})
 	if err != nil || who.Subject != "service:ops" || who.Audience != "linkchain" {
 		t.Fatalf("who-am-i = %+v, %v", who, err)
+	}
+	// The key routes are mounted: the ML-DSA-44 key of LINKCHAIN_KEYS_DIR,
+	// public only.
+	for _, path := range []string{"/.well-known/jwks.json", "/jwks/linkchain.json"} {
+		code, body := request(t, http.MethodGet, base+path)
+		if code != 200 || !strings.Contains(body, `"kid":"`+keys[0].KID()+`"`) || !strings.Contains(body, `"use":"sig"`) || strings.Contains(body, `"priv"`) {
+			t.Fatalf("GET %s: %d %s", path, code, body)
+		}
+	}
+	if code, _ := request(t, http.MethodGet, base+"/jwks/nope.json"); code != 404 {
+		t.Fatalf("GET /jwks/nope.json: %d, want 404", code)
 	}
 	// A body over 64 KB is refused before decoding.
 	resp, err := http.Post(base+"/rpc/TokenService/begin-login", "application/cbor", strings.NewReader(strings.Repeat("a", 65<<10)))

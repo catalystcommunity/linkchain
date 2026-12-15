@@ -16,8 +16,15 @@ func TestNewChecksConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	bare, err := token.GenerateKey(token.EdDSA) // a key with no audience
+	if err != nil {
+		t.Fatal(err)
+	}
 	ed, err := token.GenerateKey(token.EdDSA)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if ed, err = ed.ForAudience("nats"); err != nil {
 		t.Fatal(err)
 	}
 	good := func() server.Config {
@@ -43,6 +50,10 @@ func TestNewChecksConfig(t *testing.T) {
 		"EdDSA key as ML-DSA": {func(c *server.Config) { c.SigningKIDs[token.MLDSA44] = ed.KID() }, "of ML-DSA-44 is a EdDSA key, want ML-DSA-44"},
 		"ML-DSA key of an EdDSA audience": {func(c *server.Config) { c.SigningKIDs["nats"] = ml.KID() },
 			"of nats is a ML-DSA-44 key, want EdDSA"},
+		"EdDSA key with no audience": {func(c *server.Config) { c.Keys = append(c.Keys, bare) },
+			"server: EdDSA key " + bare.KID() + " has no audience (linkchain_aud)"},
+		"EdDSA key of another audience": {func(c *server.Config) { c.SigningKIDs["third"] = ed.KID() },
+			`of third is a key of the audience "nats"`},
 		"public key only": {func(c *server.Config) { c.Keys = []*token.Key{ml.Public(), ed} }, "the key has no private part"},
 		"no session idle": {func(c *server.Config) { c.SessionIdle = 0 }, "at least 1 second"},
 		"no database":     {func(c *server.Config) { c.DB = nil }, "a database and a LinkKeys client are required"},

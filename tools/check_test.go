@@ -268,6 +268,77 @@ func TestCheckFails(t *testing.T) {
 	}
 }
 
+// check.sh vets and tests the client modules verify/ and tokensource/,
+// after the root module and before the tools/ modules.
+func TestCheckClientModules(t *testing.T) {
+	dir := repo(t)
+	for _, m := range []string{"verify", "tokensource"} {
+		writeFile(t, filepath.Join(dir, m, "go.mod"), "module example.local/"+m+"\n\ngo 1.27.0\n")
+		writeFile(t, filepath.Join(dir, m, "main.go"), goodMain)
+		writeFile(t, filepath.Join(dir, m, "main_test.go"), goodTest)
+	}
+	code, out := check(t, dir)
+	if code != 0 {
+		t.Fatalf("exit %d, want 0:\n%s", code, out)
+	}
+	last := -1
+	for _, m := range []string{".", "verify", "tokensource", "tools/sub"} {
+		i := strings.Index(out, "== go vet + go test: "+m+"\n")
+		if i <= last {
+			t.Fatalf("output has no %q after the module before it:\n%s", m, out)
+		}
+		last = i
+	}
+	for _, tc := range []struct{ file, body, want string }{
+		{"verify/main_test.go", failTest, "broken on purpose"},
+		{"tokensource/main_test.go", failTest, "broken on purpose"},
+		{"verify/main.go", vetBad, "fmt.Printf format %d reads arg #2, but call has 1 arg"},
+		{"tokensource/main.go", vetBad, "fmt.Printf format %d reads arg #2, but call has 1 arg"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			bad := repo(t)
+			for _, m := range []string{"verify", "tokensource"} {
+				writeFile(t, filepath.Join(bad, m, "go.mod"), "module example.local/"+m+"\n\ngo 1.27.0\n")
+				writeFile(t, filepath.Join(bad, m, "main.go"), goodMain)
+				writeFile(t, filepath.Join(bad, m, "main_test.go"), goodTest)
+			}
+			writeFile(t, filepath.Join(bad, tc.file), tc.body)
+			code, out := check(t, bad)
+			if code == 0 || !strings.Contains(out, tc.want) || strings.Contains(out, "ALL CHECKS PASSED") {
+				t.Fatalf("exit %d, want a failure with %q:\n%s", code, tc.want, out)
+			}
+		})
+	}
+}
+
+// The repository has the client modules verify/ and tokensource/ (section
+// 7.4) with their module paths. verify has no requirement, so a consumer
+// does not pull the server; tokensource takes the root module (package api)
+// from its local path.
+func TestClientModules(t *testing.T) {
+	read := func(path string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("..", path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	v := read("verify/go.mod")
+	if !strings.HasPrefix(v, "module github.com/catalystcommunity/linkchain/verify\n") || !strings.Contains(v, "\ngo 1.27.0\n") ||
+		strings.Contains(v, "require") {
+		t.Fatalf("verify/go.mod:\n%s", v)
+	}
+	ts := read("tokensource/go.mod")
+	if !strings.HasPrefix(ts, "module github.com/catalystcommunity/linkchain/tokensource\n") || !strings.Contains(ts, "\ngo 1.27.0\n") ||
+		!strings.Contains(ts, "github.com/catalystcommunity/linkchain => ../\n") {
+		t.Fatalf("tokensource/go.mod:\n%s", ts)
+	}
+	if strings.Contains(read("verify/verify.go")+read("verify/token.go")+read("verify/jwks.go"), "linkchain/internal") {
+		t.Fatal("the verify module imports a package of the server")
+	}
+}
+
 // The repository has the dispatchgen module in tools/, so check.sh vets
 // and tests it.
 func TestDispatchgenIsAToolsModule(t *testing.T) {

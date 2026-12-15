@@ -82,7 +82,9 @@ type Config struct {
 	Keys []*token.Key
 	// SigningKIDs is LINKCHAIN_SIGNING_KIDS: the kid of the active key of
 	// ML-DSA-44 (the name "ML-DSA-44"), and of each EdDSA audience (its
-	// name).
+	// name). The active key of an EdDSA audience must be a key of that
+	// audience. Each EdDSA key of Keys has an audience; all EdDSA keys of an
+	// audience verify its tokens, and only the active one signs.
 	SigningKIDs map[string]string
 	// SessionIdle and SessionMax are LINKCHAIN_SESSION_IDLE and
 	// LINKCHAIN_SESSION_MAX (section 4.5).
@@ -124,6 +126,13 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("server: the session idle and max times must be at least 1 second")
 	}
 	s := &Service{cfg: cfg}
+	// Each EdDSA key signs for exactly one audience (section 4.3): its key
+	// file names it in linkchain_aud.
+	for _, k := range cfg.Keys {
+		if k.Alg() == token.EdDSA && k.Audience() == "" {
+			return nil, fmt.Errorf("server: %s key %s has no audience (%s)", token.EdDSA, k.KID(), token.AudienceMember)
+		}
+	}
 	for name, kid := range cfg.SigningKIDs {
 		want := token.EdDSA
 		if name == token.MLDSA44 {
@@ -135,6 +144,9 @@ func New(cfg Config) (*Service, error) {
 		}
 		if k.Alg() != want {
 			return nil, fmt.Errorf("server: signing kid %q of %s is a %s key, want %s", kid, name, k.Alg(), want)
+		}
+		if want == token.EdDSA && k.Audience() != name {
+			return nil, fmt.Errorf("server: signing kid %q of %s is a key of the audience %q", kid, name, k.Audience())
 		}
 	}
 	s.signing = s.key(cfg.SigningKIDs[token.MLDSA44])

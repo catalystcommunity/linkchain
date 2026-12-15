@@ -151,13 +151,19 @@ The signature is post-quantum by default: ML-DSA-44 (FIPS 204), JWS
 - Each signing key is one JWK file in `LINKCHAIN_KEYS_DIR`, mode 600.
   - ML-DSA-44: `{"kty":"AKP","alg":"ML-DSA-44","pub":…,"priv":…,"kid":…}`.
     `priv` is the 32-byte seed.
-  - Ed25519: `{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","x":…,"d":…,"kid":…}`.
+  - Ed25519: `{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","x":…,"d":…,"kid":…,"linkchain_aud":…}`.
+    `linkchain_aud` is the one audience of the key (`linkchain keygen
+    --alg EdDSA --aud <audience>`). linkchain does not start with an
+    Ed25519 key file that has no `linkchain_aud`. It is not a member of
+    the thumbprint, and it is not in the JWKS.
 - `kid` is the JWK thumbprint (RFC 7638): base64url SHA-256 over the
   required members. For AKP the members are `alg`, `kty`, `pub`.
 - Each Ed25519 key signs for exactly one audience. Each ML-DSA key can
   sign for all ML-DSA audiences.
 - `LINKCHAIN_SIGNING_KIDS` names the active key for each algorithm, and
-  for each EdDSA audience.
+  for each EdDSA audience. All Ed25519 keys of an audience verify its
+  tokens and are in its JWKS, so a token of an earlier key still verifies
+  after a rotation.
 - `GET /jwks/<audience>.json` gives the public keys of that audience: the
   keys of its algorithm only, each with `alg` and `use: sig`.
   `Cache-Control: max-age=300`.
