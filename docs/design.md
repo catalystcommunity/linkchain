@@ -459,7 +459,8 @@ linkchain keeps the Magi flow as it is. The binding rules stay:
   form post) is required.
 - A random cookie binds the browser to the callback. linkchain keeps only
   hashes of `login_id`, the start token, `lk_state`, and the cookie.
-- `poll-login` gives the credential one time, with a one-time code.
+- `poll-login` gives the credential one time, with a one-time code. The
+  code works until the login expires (`expires_ms` of `begin-login`).
 
 ### 8.2 Origins
 

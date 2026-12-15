@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"html/template"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -156,70 +155,45 @@ func (s *Service) cors(next http.Handler) http.Handler {
 	})
 }
 
-var page = template.Must(template.New("p").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>linkchain sign in</title><style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;line-height:1.5}
-button,input{font-size:1rem;padding:.5rem}</style></head><body>
-<h1>{{.Title}}</h1>{{if .Text}}<p>{{.Text}}</p>{{end}}
-{{if .Code}}<p><code style="font-size:1.1rem">{{.Masked}}</code></p>
-<p><button type="button" id="copy" data-code="{{.Code}}">Copy code</button></p>
-<script nonce="{{.Nonce}}">document.getElementById("copy").onclick=function(){var b=this;navigator.clipboard.writeText(b.dataset.code).then(function(){b.textContent="Copied"},function(){b.textContent="Copy failed"})}</script>{{end}}
-{{if .Start}}<form method="post" action="start"><input type="hidden" name="t" value="{{.Start}}">
-<p>{{if .Identity}}Identity: <b>{{.Identity}}</b>{{else}}<label>Identity (user@domain or domain)<br><input name="identity" required autocomplete="username"></label>{{end}}<br>Program: <b>{{.Client}}</b></p>
-<p>Continue only if you started this sign-in.</p>
-<button type="submit">Continue</button></form>{{end}}
-{{if .Back}}<p><a href="{{.Back}}">Back to the program</a></p>{{end}}
-</body></html>`))
-
-type view struct {
-	Title, Text, Start, Identity, Client, Back, Code string
-	Masked, Nonce                                    string // set by render
-}
-
-func render(w http.ResponseWriter, code int, v view) {
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
-	// "no-referrer" makes browsers send "Origin: null" on the form post,
-	// which sameOrigin refuses. "same-origin" still hides the start token
-	// from other origins.
-	h.Set("Referrer-Policy", "same-origin")
-	h.Set("X-Frame-Options", "DENY")
-	csp := "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'"
-	if v.Code != "" {
-		// The page shows only the end of the code. The Copy button needs
-		// the one inline script that has this nonce.
-		v.Nonce = randomToken()
-		v.Masked = strings.Repeat("•", 8) + v.Code[max(0, len(v.Code)-6):]
-		csp += "; script-src 'nonce-" + v.Nonce + "'"
-	}
-	h.Set("Content-Security-Policy", csp)
-	w.WriteHeader(code)
-	page.Execute(w, v)
-}
-
 var startRE = regexp.MustCompile(`^lst_[A-Za-z0-9_-]{43}$`)
 
 func (s *Service) startPage(w http.ResponseWriter, r *http.Request) {
 	t := r.URL.Query().Get("t")
 	if !startRE.MatchString(t) {
-		render(w, http.StatusNotFound, view{Title: "Unknown sign-in link", Text: "Start the sign in again from your program."})
+		render(w, http.StatusNotFound, unknownLinkPage())
 		return
 	}
 	l, err := s.cfg.DB.LoginByStart(r.Context(), store.Hash(t))
 	if errors.Is(err, store.ErrNotFound) {
-		render(w, http.StatusNotFound, view{Title: "Unknown sign-in link", Text: "Start the sign in again from your program."})
+		render(w, http.StatusNotFound, unknownLinkPage())
 		return
 	}
 	if err != nil {
-		render(w, http.StatusServiceUnavailable, view{Title: "Sign in is not available", Text: "Try again later."})
+		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, ""))
 		return
 	}
-	if l.Status != store.LoginPending || s.now().UnixMilli() >= l.ExpiresMs {
-		render(w, http.StatusGone, view{Title: "This sign-in link was used or expired", Text: "Start the sign in again from your program."})
+	if v, gone := s.goneLink(l); gone {
+		render(w, http.StatusGone, v)
 		return
 	}
-	render(w, http.StatusOK, view{Title: "Sign in with LinkKeys", Start: t, Identity: l.Identity, Client: l.Client})
+	render(w, http.StatusOK, startView(t, l))
+}
+
+// goneLink gives the page of a start link that was used or expired.
+func (s *Service) goneLink(l store.Login) (view, bool) {
+	if l.Status != store.LoginPending {
+		return linkUsedPage(l.Client), true
+	}
+	if s.now().UnixMilli() >= l.ExpiresMs {
+		return linkExpiredPage(l.Client), true
+	}
+	return view{}, false
+}
+
+// startView is the start page of the login l with the start token t.
+func startView(t string, l store.Login) view {
+	return view{Kind: pageStart, Step: stepConfirm, App: l.Client, ReturnOrigin: returnOrigin(l.ReturnURL),
+		Title: l.Client + " wants you to sign in with LinkKeys", Start: t, Identity: l.Identity}
 }
 
 // sameOrigin accepts a form post only from the linkchain origin. Without
@@ -237,50 +211,53 @@ func cookieName(stateHash string) string { return "linkchain_login_" + stateHash
 
 func (s *Service) startPost(w http.ResponseWriter, r *http.Request) {
 	if !s.sameOrigin(r) {
-		render(w, http.StatusForbidden, view{Title: "Request refused", Text: "The request did not come from the linkchain sign-in page."})
+		render(w, http.StatusForbidden, problem(stepConfirm, "", "This request was refused",
+			"The request did not come from the linkchain sign-in page.",
+			"Open the sign-in link from the app again, and select Continue to LinkKeys on that page."))
 		return
 	}
 	ctx := r.Context()
-	gone := view{Title: "This sign-in link was used or expired", Text: "Start the sign in again from your program."}
 	t := r.PostFormValue("t")
 	if !startRE.MatchString(t) {
-		render(w, http.StatusGone, gone)
+		render(w, http.StatusGone, unknownLinkPage())
 		return
 	}
 	l, err := s.cfg.DB.LoginByStart(ctx, store.Hash(t))
 	if errors.Is(err, store.ErrNotFound) {
-		render(w, http.StatusGone, gone)
+		render(w, http.StatusGone, unknownLinkPage())
 		return
 	}
 	if err != nil {
-		render(w, http.StatusServiceUnavailable, view{Title: "Sign in is not available", Text: "Try again later."})
+		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, ""))
 		return
 	}
 	now := s.now()
-	if l.Status != store.LoginPending || now.UnixMilli() >= l.ExpiresMs {
-		render(w, http.StatusGone, gone)
+	if v, gone := s.goneLink(l); gone {
+		render(w, http.StatusGone, v)
 		return
 	}
 	// The identity of begin-login, or the one that the person gives here.
 	// A wrong identity keeps the link, so the person can correct it.
-	again := view{Title: "Sign in with LinkKeys", Start: t, Identity: l.Identity, Client: l.Client}
+	again := startView(t, l)
 	raw := l.Identity
 	if raw == "" {
 		raw = r.PostFormValue("identity")
+		again.Entered = raw
 	}
 	id, err := linkkeys.ParseIdentity(raw)
 	if err != nil {
-		again.Text = "Give your identity as user@domain or domain."
+		again.What = "Give your identity as user@domain or domain."
+		again.Do = "For example: alice@example.com, or example.com."
 		render(w, http.StatusBadRequest, again)
 		return
 	}
 	aud, err := s.cfg.DB.GetAudience(ctx, l.Client)
 	if err != nil {
-		render(w, http.StatusServiceUnavailable, view{Title: "Sign in is not available", Text: "Try again later."})
+		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, l.Client))
 		return
 	}
 	if !slices.Contains(aud.AllowedDomains, id.Domain) {
-		again.Text = "People of " + id.Domain + " cannot sign in to " + aud.Name + "."
+		again.What, again.Do = domainProblem(id.Domain, aud.Name)
 		render(w, http.StatusForbidden, again)
 		return
 	}
@@ -288,11 +265,11 @@ func (s *Service) startPost(w http.ResponseWriter, r *http.Request) {
 	binding := randomToken()
 	l, err = s.cfg.DB.MarkLogin(ctx, l.LoginHash, store.LoginPending, store.LoginStarted, store.LoginChange{CookieHash: store.Hash(binding)})
 	if errors.Is(err, store.ErrNotFound) {
-		render(w, http.StatusGone, gone)
+		render(w, http.StatusGone, linkUsedPage(again.App))
 		return
 	}
 	if err != nil {
-		render(w, http.StatusServiceUnavailable, view{Title: "Sign in is not available", Text: "Try again later."})
+		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, again.App))
 		return
 	}
 	idpURL, p, err := s.cfg.LinkKeys.Begin(ctx, id, s.cfg.PublicURL+"/login/callback")
@@ -308,7 +285,9 @@ func (s *Service) startPost(w http.ResponseWriter, r *http.Request) {
 		if _, ferr := s.cfg.DB.MarkLogin(context.WithoutCancel(ctx), l.LoginHash, store.LoginStarted, store.LoginFailed, store.LoginChange{}); ferr != nil {
 			s.log().Error("fail login", "err", ferr)
 		}
-		render(w, http.StatusServiceUnavailable, view{Title: "Sign in is not available", Text: "LinkKeys is not available. Start the sign in again from your program."})
+		render(w, http.StatusServiceUnavailable, problem(stepLinkKeys, l.Client, "LinkKeys is not available",
+			"linkchain could not reach LinkKeys for "+id.Domain+".",
+			"Wait a minute, then start the sign-in again in "+l.Client+"."))
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -324,11 +303,13 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	state, enc := q.Get("lk_state"), q.Get("encrypted_token")
 	if state == "" || len(state) > 256 {
-		render(w, http.StatusBadRequest, view{Title: "Sign in failed", Text: "The callback has no login state."})
+		render(w, http.StatusBadRequest, problem(stepLinkKeys, "", "This sign-in callback is not complete",
+			"The address that brought you here has no sign-in state.", startAgain("")))
 		return
 	}
 	ctx := r.Context()
-	unknown := view{Title: "Sign in failed", Text: "This sign-in callback is unknown or was already used."}
+	unknown := problem(stepLinkKeys, "", "This sign-in link was already used",
+		"This sign-in callback is unknown or was already used. Each sign-in works one time.", startAgain(""))
 	l, err := s.cfg.DB.LoginByState(ctx, store.Hash(state))
 	if err == nil {
 		// One time: a replayed callback finds no started login.
@@ -339,25 +320,30 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		render(w, http.StatusServiceUnavailable, view{Title: "Sign in failed", Text: "Try again later."})
+		render(w, http.StatusServiceUnavailable, unavailablePage(stepLinkKeys, ""))
 		return
 	}
-	finish := func(status int, code, msg string) {
+	app := l.Client
+	finish := func(status int, code string, v view) {
 		// The login fails also when the browser goes away.
 		if _, err := s.cfg.DB.MarkLogin(context.WithoutCancel(ctx), l.LoginHash, store.LoginCompleting, store.LoginFailed, store.LoginChange{}); err != nil {
 			s.log().Error("fail login", "err", err)
 		}
 		s.log().Warn("sign-in refused", "code", code, "client", l.Client, "domain", l.Domain)
-		render(w, status, view{Title: "Sign in failed", Text: msg, Back: l.ReturnURL})
+		v.Back = backLink(l.ReturnURL)
+		render(w, status, v)
 	}
 	c, err := r.Cookie(cookieName(l.StateHash))
 	if err != nil || !equal(store.Hash(c.Value), l.CookieHash) {
-		finish(http.StatusForbidden, "browser_mismatch", "This browser did not start this sign in. Start again from your program, in this browser.")
+		finish(http.StatusForbidden, "browser_mismatch", problem(stepLinkKeys, app, "Finish the sign-in in the browser that started it",
+			"This browser did not start this sign in, so linkchain stopped it to keep your account safe.",
+			"Start the sign-in again in "+app+", and finish it in this browser."))
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: c.Name, Value: "", Path: "/login/callback", MaxAge: -1})
 	if s.now().UnixMilli() >= l.ExpiresMs {
-		finish(http.StatusGone, "expired", "The sign in expired. Start again from your program.")
+		finish(http.StatusGone, "expired", problem(stepLinkKeys, app, "This sign-in expired",
+			"The sign-in expired before LinkKeys sent you back. A sign-in works for "+minutesText(LoginTTL)+".", startAgain(app)))
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -368,22 +354,22 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var le *linkkeys.LoginError
 		if errors.As(err, &le) {
-			finish(http.StatusForbidden, le.Code, "LinkKeys did not verify the sign in ("+le.Code+").")
+			finish(http.StatusForbidden, le.Code, linkKeysRefusedPage(app, le.Code))
 		} else {
 			s.log().Error("sign-in callback", "err", linkkeys.Why(err))
-			finish(http.StatusBadGateway, "linkkeys_unavailable", "LinkKeys could not complete the sign in. Try again.")
+			finish(http.StatusBadGateway, "linkkeys_unavailable", linkKeysFailedPage(app))
 		}
 		return
 	}
 	subject, err := s.subject(ctx, l.Client, v)
 	if err != nil {
-		finish(http.StatusForbidden, "subject_not_permitted", err.Error())
+		finish(http.StatusForbidden, "subject_not_permitted", err.(*pageErr).v)
 		return
 	}
 	sess, credential, err := s.startSession(ctx, subject, displayName(v))
 	if err != nil {
 		s.log().Error("start session", "err", err)
-		finish(http.StatusServiceUnavailable, "session_failed", "linkchain could not save the sign in. Try again.")
+		finish(http.StatusServiceUnavailable, "session_failed", notSavedPage(app))
 		return
 	}
 	// The code goes only to this browser. The program that polls must show
@@ -394,7 +380,7 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		Subject: subject, Credential: credential, CodeHash: store.Hash(code), SID: sess.SID}); err != nil {
 		s.log().Error("complete login", "err", err)
 		s.cfg.DB.EndSession(ctx, sess.SID, s.now().UnixMilli())
-		render(w, http.StatusServiceUnavailable, view{Title: "Sign in failed", Text: "Try again."})
+		render(w, http.StatusServiceUnavailable, notSavedPage(app))
 		return
 	}
 	s.log().Info("sign-in", "sub", subject, "client", l.Client, "sid", sess.SID, "user_id", v.UserID, "domain", v.Domain)
@@ -412,24 +398,26 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = subject
 	}
-	render(w, http.StatusOK, view{Title: "Signed in as " + name,
-		Text: "Copy this code and paste it into the program that started the sign in. Do not give it to anyone else. The program shows the same last 6 characters.", Code: code})
+	// The code works one time, until the login expires (pollResult).
+	render(w, http.StatusOK, view{Kind: pageCode, Step: stepBack, App: app, Title: "Signed in as " + name, Name: name,
+		Code: code, Life: minutesText(time.UnixMilli(l.ExpiresMs).Sub(s.now()))})
 }
 
 var userIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // subject admits a verified sign-in and names it user:<user_id>@<domain>
-// (section 3.1). The domain must be in the allowed list of the client
+// (section 3.1). Its error is a *pageErr. The domain must be in the allowed list of the client
 // audience now. The LinkKeys user ID is a UUID and does not change. A
 // handle can change or repeat, so it is only a display name.
 func (s *Service) subject(ctx context.Context, client string, v linkkeys.Verified) (string, error) {
 	d, uid := strings.ToLower(v.Domain), strings.ToLower(v.UserID)
 	aud, err := s.cfg.DB.GetAudience(ctx, client)
 	if err != nil || !slices.Contains(aud.AllowedDomains, d) {
-		return "", errors.New("People of " + d + " cannot sign in to " + client + ".")
+		return "", &pageErr{domainPage(stepLinkKeys, client, d)}
 	}
 	if !userIDRE.MatchString(uid) {
-		return "", errors.New("The LinkKeys user ID is not valid.")
+		return "", &pageErr{problem(stepLinkKeys, client, "LinkKeys sent a user ID that is not valid",
+			"The LinkKeys user ID is not valid.", "Ask the admin of linkchain for help.")}
 	}
 	return "user:" + uid + "@" + d, nil
 }

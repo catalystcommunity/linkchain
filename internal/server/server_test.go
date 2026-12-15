@@ -247,6 +247,17 @@ func (e env) pollCode(id string, waitMs uint64, code string) api.PollLoginRespon
 
 var pageCodeRE = regexp.MustCompile(`lcd_[A-Za-z0-9_-]{43}`)
 
+// groupedCode is the code as the code page shows it: in groups of 4
+// characters.
+func groupedCode(code string) string {
+	g := ""
+	for len(code) > 4 {
+		g += "<span>" + code[:4] + "</span>"
+		code = code[4:]
+	}
+	return g + "<span>" + code + "</span>"
+}
+
 // redirectCode checks that location is back plus a code, and returns the code.
 func redirectCode(t *testing.T, location, back string) string {
 	t.Helper()
@@ -350,10 +361,10 @@ func TestLoginSuccessAndCredentialOnce(t *testing.T) {
 	if code == "" {
 		t.Fatalf("no code on the page: %s", page)
 	}
-	// The page shows only the last 6 characters; the full code is only in
-	// the Copy button.
-	if strings.Count(page, code) != 1 || !strings.Contains(page, `data-code="`+code+`"`) || !strings.Contains(page, "••••••••"+code[len(code)-6:]) {
-		t.Fatalf("code is not masked: %s", page)
+	// The page shows the code in groups of 4 characters; the whole code is
+	// only in the Copy button.
+	if strings.Count(page, code) != 1 || !strings.Contains(page, `data-code="`+code+`"`) || !strings.Contains(page, groupedCode(code)) {
+		t.Fatalf("code is not grouped: %s", page)
 	}
 	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'nonce-") {
 		t.Fatalf("csp = %q", csp)
@@ -413,11 +424,11 @@ func TestLoginSuccessAndCredentialOnce(t *testing.T) {
 		}
 	})
 	t.Run("start link works once", func(t *testing.T) {
-		if resp, page := b.do("GET", r.Url, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+		if resp, page := b.do("GET", r.Url, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "This sign-in link was already used") {
 			t.Fatalf("reused start link %d: %s", resp.StatusCode, page)
 		}
 		resp, page := b.do("POST", public+"/login/start", url.Values{"t": {startToken(r.Url)}}, "Origin", public)
-		if resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+		if resp.StatusCode != http.StatusGone || !strings.Contains(page, "This sign-in link was already used") {
 			t.Fatalf("reused start post %d: %s", resp.StatusCode, page)
 		}
 	})
@@ -501,11 +512,11 @@ func TestCallbackFailures(t *testing.T) {
 		r := e.begin("dan@example.local")
 		e.offset.Store((11 * time.Minute).Milliseconds())
 		defer e.offset.Store(0)
-		if resp, page := e.browser().do("GET", r.Url, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+		if resp, page := e.browser().do("GET", r.Url, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "This sign-in link expired") {
 			t.Fatalf("status %d: %s", resp.StatusCode, page)
 		}
 		resp, page := e.browser().do("POST", public+"/login/start", url.Values{"t": {startToken(r.Url)}}, "Origin", public)
-		if resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+		if resp.StatusCode != http.StatusGone || !strings.Contains(page, "This sign-in link expired") {
 			t.Fatalf("post status %d: %s", resp.StatusCode, page)
 		}
 	})
@@ -834,6 +845,129 @@ func TestWrongCodeFailsLogin(t *testing.T) {
 	}
 	if sess, err := e.db.GetSession(ctx, l.SID); err != nil || sess.EndedMs == nil {
 		t.Fatalf("session = %+v, %v; want ended", sess, err)
+	}
+}
+
+// The code works one time, until the login expires: the code page says
+// for how long.
+func TestCodeExpires(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	defer e.offset.Store(0)
+	login := func() (api.BeginLoginResponse, string, store.Login) {
+		t.Helper()
+		e.offset.Store(0)
+		r := e.begin("alice@example.local")
+		_, resp, page := e.login(e.browser(), r, aliceID, "Alice")
+		code := pageCodeRE.FindString(page)
+		if resp.StatusCode != 200 || code == "" || !strings.Contains(page, "The code works one time, for the next 10 minutes.") {
+			t.Fatalf("callback %d: %s", resp.StatusCode, page)
+		}
+		l, err := e.db.LoginByID(ctx, store.Hash(r.LoginId))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r, code, l
+	}
+
+	// 5 s before the expiry, the code works.
+	r, code, l := login()
+	e.offset.Store(l.ExpiresMs - time.Now().UnixMilli() - 5000)
+	if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || p.Credential == nil {
+		t.Fatalf("poll before the expiry = %+v", p)
+	}
+
+	// At the expiry, the code fails, and the session of the login ends.
+	r, code, l = login()
+	e.offset.Store(l.ExpiresMs - time.Now().UnixMilli())
+	if p := e.pollCode(r.LoginId, 0, code); p.Status != "failed" || p.Credential != nil {
+		t.Fatalf("poll at the expiry = %+v", p)
+	}
+	if p := e.poll(r.LoginId, 0); p.Status != "failed" {
+		t.Fatalf("poll without code after the expiry = %+v", p)
+	}
+	if sess, err := e.db.GetSession(ctx, l.SID); err != nil || sess.EndedMs == nil {
+		t.Fatalf("session = %+v, %v; want ended", sess, err)
+	}
+	if !strings.Contains(e.logs.String(), `"msg":"sign-in refused","code":"code_expired","sub":"user:`+aliceID+`@example.local"`) {
+		t.Fatalf("no log line of the expired code: %s", e.logs.String())
+	}
+}
+
+// The pages of a sign-in name the app and the current step, say what to
+// do, and never have the login_id or a token.
+func TestSignInPages(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	var pages []string
+	have := func(what string, resp *http.Response, page string, status int, want ...string) {
+		t.Helper()
+		pages = append(pages, page)
+		if resp.StatusCode != status {
+			t.Fatalf("%s: status %d, want %d: %s", what, resp.StatusCode, status, page)
+		}
+		for _, w := range want {
+			if !strings.Contains(page, w) {
+				t.Errorf("%s: no %q in the page: %s", what, w, page)
+			}
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if !strings.Contains(csp, "style-src 'sha256-") || !strings.Contains(csp, "frame-ancestors 'none'") ||
+			resp.Header.Get("X-Frame-Options") != "DENY" {
+			t.Errorf("%s: CSP %q", what, csp)
+		}
+	}
+
+	// A start with a return_url and no identity hint.
+	back := appSite + "/done"
+	r, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client, ReturnUrl: &back})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := e.browser()
+	resp, page := b.do("GET", r.Url, nil)
+	have("start", resp, page, 200, `<span class="app">app</span> wants you to sign in with LinkKeys`,
+		`you go back to <span class="origin">https://app.example.local</span>.`,
+		`<li aria-current="step"><span class="n">Step 1</span><span>Confirm here</span></li>`, `name="identity"`, "Continue to LinkKeys")
+	resp, page = b.do("POST", public+"/login/start", url.Values{"t": {startToken(r.Url)}, "identity": {"eve@evil.example"}}, "Origin", public)
+	have("domain not allowed", resp, page, http.StatusForbidden, "People of evil.example cannot sign in to app yet.",
+		"Ask the admin of linkchain to add evil.example.", `value="eve@evil.example"`, "Continue to LinkKeys")
+	// The callback in another browser: the page links back to the app.
+	cb, err := e.d.Authorize(b.start(r.Url, "alice@example.local"), aliceID, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, page = e.browser().do("GET", cb, nil)
+	have("other browser", resp, page, http.StatusForbidden, "<h2>What to do</h2>",
+		"Start the sign-in again in app, and finish it in this browser.",
+		`<li aria-current="step"><span class="n">Step 2</span><span>Sign in at LinkKeys</span></li>`,
+		`<a href="`+back+`">Back to app</a>`)
+
+	// A sign-in with a code.
+	r2 := e.begin("alice@example.local")
+	_, resp, page = e.login(e.browser(), r2, aliceID, "Alice")
+	code := pageCodeRE.FindString(page)
+	have("code", resp, page, 200, "Go back to app and paste this code.", `aria-label="sign-in code"`,
+		groupedCode(code), `data-code="`+code+`"`,
+		`<li aria-current="step"><span class="n">Step 3</span><span>Back to app</span></li>`)
+	nonce := strings.TrimSuffix(strings.TrimPrefix(regexp.MustCompile(`'nonce-[^']+'`).FindString(resp.Header.Get("Content-Security-Policy")), "'nonce-"), "'")
+	if nonce == "" || !strings.Contains(page, `<script nonce="`+nonce+`">`) {
+		t.Errorf("the script has not the nonce %q of the CSP", nonce)
+	}
+	p := e.pollCode(r2.LoginId, 0, code)
+	if p.Status != "complete" || p.Credential == nil {
+		t.Fatalf("poll = %+v", p)
+	}
+
+	if len(pages) != 4 {
+		t.Fatalf("%d pages", len(pages))
+	}
+	for i, page := range pages {
+		for name, secret := range map[string]string{"login_id": r.LoginId, "second login_id": r2.LoginId, "credential": *p.Credential} {
+			if strings.Contains(page, secret) {
+				t.Errorf("page %d has the %s", i, name)
+			}
+		}
 	}
 }
 
