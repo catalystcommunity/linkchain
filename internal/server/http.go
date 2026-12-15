@@ -23,8 +23,9 @@ import (
 // has a body of at most MaxBody bytes.
 func (s *Service) Handler() http.Handler {
 	rs := &rpc.Server{
-		Verifier:  verifier{s},
-		Anonymous: map[string]bool{"TokenService/begin-login": true, "TokenService/poll-login": true},
+		Verifier: verifier{s},
+		// exchange needs no bearer token: its subject_token is the proof.
+		Anonymous: map[string]bool{"TokenService/begin-login": true, "TokenService/poll-login": true, "TokenService/exchange": true},
 		MaxBody:   MaxBody,
 		Log:       s.log(),
 	}

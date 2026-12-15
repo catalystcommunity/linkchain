@@ -74,6 +74,10 @@ func (s *syncBuffer) String() string {
 type options struct {
 	idle, max time.Duration
 	trusted   []netip.Prefix
+	// keys are more keys of the keys directory, and kids more entries of
+	// LINKCHAIN_SIGNING_KIDS (for example the EdDSA key of an audience).
+	keys []*token.Key
+	kids map[string]string
 }
 
 func setup(t *testing.T) env { return setupWith(t, options{}) }
@@ -102,11 +106,15 @@ func setupWith(t *testing.T, o options) env {
 	}
 	var off atomic.Int64
 	logs := &syncBuffer{}
+	kids := map[string]string{token.MLDSA44: keys.Signing.KID()}
+	for name, kid := range o.kids {
+		kids[name] = kid
+	}
 	svc, err := server.New(server.Config{
 		DB: db, PublicURL: public,
 		LinkKeys:    &lk.Client{RP: lk.NewRpClient(rt.Transport()), RPDomain: rt.RPDomain, DNS: d},
-		Keys:        []*token.Key{keys.Signing},
-		SigningKIDs: map[string]string{token.MLDSA44: keys.Signing.KID()},
+		Keys:        append([]*token.Key{keys.Signing}, o.keys...),
+		SigningKIDs: kids,
 		SessionIdle: o.idle, SessionMax: o.max, TrustedProxies: o.trusted,
 		Now:          func() time.Time { return time.Now().Add(time.Duration(off.Load()) * time.Millisecond) },
 		Log:          slog.New(slog.NewJSONHandler(logs, nil)),

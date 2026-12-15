@@ -151,3 +151,30 @@ func TestForwardSendsCallerToken(t *testing.T) {
 		t.Fatalf("own: %q %v", out, err)
 	}
 }
+
+// The missing scopes of an error go to the client, and an error without
+// them has none.
+func TestErrorMissingScopes(t *testing.T) {
+	s := &Server{Verifier: testVerifier{"tok": "service:magi"}}
+	s.Register("EchoService", map[string]func(context.Context, []byte) ([]byte, error){
+		"scopes": func(context.Context, []byte) ([]byte, error) {
+			e := Denied("scope_not_allowed: not permitted")
+			e.MissingScopes = []string{"a:write", "b:read"}
+			return nil, e
+		},
+		"plain": func(context.Context, []byte) ([]byte, error) { return nil, Denied("no") },
+	})
+	srv := httptest.NewServer(Mux(s, nil))
+	defer srv.Close()
+	c := NewClient(srv.URL, StaticToken("tok"))
+	_, err := c.Call(context.Background(), "EchoService", "scopes", nil)
+	var e *Error
+	if !errors.As(err, &e) || e.Code != 403 || e.Message != "scope_not_allowed: not permitted" ||
+		strings.Join(e.MissingScopes, " ") != "a:write b:read" {
+		t.Fatalf("scopes: %#v", err)
+	}
+	_, err = c.Call(context.Background(), "EchoService", "plain", nil)
+	if !errors.As(err, &e) || e.Code != 403 || e.MissingScopes != nil {
+		t.Fatalf("plain: %#v", err)
+	}
+}

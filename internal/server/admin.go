@@ -468,18 +468,3 @@ func (s *Service) SetOwnerSlug(ctx context.Context, req api.SetOwnerSlugRequest)
 	s.log().Info("owner slug set", "by", a.sub, "subject", req.Subject, "slug", req.Slug)
 	return api.OwnerSlug{Slug: req.Slug, Subject: req.Subject}, nil
 }
-
-// Mint is task 7 of the work plan (section 16).
-func (s *Service) Mint(context.Context, api.MintRequest) (api.MintResponse, error) {
-	return api.MintResponse{}, rpc.Errorf(501, "mint is not implemented yet")
-}
-
-// StopSubject is task 7 of the work plan (section 16).
-func (s *Service) StopSubject(context.Context, api.StopSubjectRequest) (api.SubjectState, error) {
-	return api.SubjectState{}, rpc.Errorf(501, "stop-subject is not implemented yet")
-}
-
-// StartSubject is task 7 of the work plan (section 16).
-func (s *Service) StartSubject(context.Context, api.StartSubjectRequest) (api.SubjectState, error) {
-	return api.SubjectState{}, rpc.Errorf(501, "start-subject is not implemented yet")
-}
