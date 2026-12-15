@@ -214,6 +214,34 @@ func TestEndSubjectSessions(t *testing.T) {
 	}
 }
 
+// ListUsers gives each person one time, newest sign-in first, with the
+// name of the newest session that has one, and at most limit of them.
+func TestListUsers(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	carol := "user:0190d2c1-0000-7000-8000-000000000003@example.local"
+	for _, s := range []Session{
+		{SID: "a1", Subject: alice, Name: "Alice Old", StartedMs: 10, IdleEndMs: 100, MaxEndMs: 100},
+		{SID: "a2", Subject: alice, Name: "Alice", StartedMs: 20, IdleEndMs: 100, MaxEndMs: 100},
+		{SID: "a3", Subject: alice, StartedMs: 30, IdleEndMs: 100, MaxEndMs: 100, EndedMs: ptr(40)},
+		{SID: "b1", Subject: bob, StartedMs: 50, IdleEndMs: 100, MaxEndMs: 100},
+		{SID: "c1", Subject: carol, Name: "Carol", StartedMs: 5, IdleEndMs: 100, MaxEndMs: 100},
+	} {
+		if err := db.CreateSession(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.ListUsers(ctx, 10)
+	want := []KnownUser{{bob, 50, ""}, {alice, 30, "Alice"}, {carol, 5, "Carol"}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ListUsers = %+v, %v; want %+v", got, err, want)
+	}
+	got, err = db.ListUsers(ctx, 2)
+	if err != nil || !reflect.DeepEqual(got, want[:2]) {
+		t.Fatalf("ListUsers(2) = %+v, %v; want %+v", got, err, want[:2])
+	}
+}
+
 func newLogin() Login {
 	return Login{
 		LoginHash: Hash("login-id"),

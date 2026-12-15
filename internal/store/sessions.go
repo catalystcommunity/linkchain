@@ -76,3 +76,28 @@ func (db *DB) EndSubjectSessions(ctx context.Context, subject string, nowMs int6
 	}
 	return tag.RowsAffected(), nil
 }
+
+// KnownUser is a person who signed in: LastSeenMs is the start of the
+// newest session of the subject, and Name the display name of the newest
+// session that has one ("" when none has one).
+type KnownUser struct {
+	Subject    string
+	LastSeenMs int64
+	Name       string
+}
+
+// ListUsers lists the subjects that have a session, newest sign-in first
+// (by subject when two are equal), at most limit of them.
+func (db *DB) ListUsers(ctx context.Context, limit int) ([]KnownUser, error) {
+	rows, err := db.pool.Query(ctx, `SELECT subject, max(started_ms),
+	    coalesce((array_agg(name ORDER BY started_ms DESC, sid DESC) FILTER (WHERE name <> ''))[1], '')
+	  FROM sessions GROUP BY subject ORDER BY max(started_ms) DESC, subject LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (KnownUser, error) {
+		var u KnownUser
+		err := r.Scan(&u.Subject, &u.LastSeenMs, &u.Name)
+		return u, err
+	})
+}
