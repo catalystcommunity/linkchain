@@ -539,7 +539,7 @@ Subjects: `ev.<owner>.<source>.<type>`.
 
 - `<owner>` is an owner slug (section 6.5). `<source>` and `<type>` match
   `[a-z0-9_-]{1,64}`.
-- Examples: `ev.home.garage.opened`, `ev.tod-h.mail.received` (owner
+- Examples: `ev.home.garage.opened`, `ev.alex.mail.received` (owner
   slugs, not display names).
 
 Permission mapping of the scopes of the audience `nats`:
