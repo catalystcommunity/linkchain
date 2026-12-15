@@ -15,7 +15,8 @@ type RoleAssignment struct {
 }
 
 // RoleScope is one row of the role map: a scope that a role gives in an
-// audience (section 6.2).
+// audience (section 6.2). A role that maps to no scopes in the audience has
+// one row with an empty Scope, and the grant of the role in the audience.
 type RoleScope struct {
 	Audience  string
 	Role      string
@@ -119,7 +120,12 @@ func (db *DB) GrantRole(ctx context.Context, subject, role, grantedBy string, no
 	return out, added, err
 }
 
-const roleScopeCols = `audience, role, scope, granted_by, granted_ms`
+// roleScopeRows selects the role map: each scope of each role of an
+// audience, and one row with an empty scope for a role that maps to no
+// scopes. The caller adds the WHERE and ORDER BY of r and m.
+const roleScopeRows = `SELECT r.audience, r.role, COALESCE(m.scope, ''),
+	  COALESCE(m.granted_by, r.granted_by), COALESCE(m.granted_ms, r.granted_ms)
+	FROM audience_roles r LEFT JOIN audience_role_scopes m ON m.audience = r.audience AND m.role = r.role`
 
 func scanRoleScopes(rows pgx.Rows) ([]RoleScope, error) {
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (RoleScope, error) {
@@ -132,8 +138,8 @@ func scanRoleScopes(rows pgx.Rows) ([]RoleScope, error) {
 // RoleScopes lists the role map of audience, by role and scope. With a
 // role that is not empty, only the rows of that role.
 func (db *DB) RoleScopes(ctx context.Context, audience, role string) ([]RoleScope, error) {
-	rows, err := db.pool.Query(ctx, `SELECT `+roleScopeCols+` FROM audience_role_scopes
-	  WHERE audience = $1 AND ($2 = '' OR role = $2) ORDER BY role, scope`, audience, role)
+	rows, err := db.pool.Query(ctx, roleScopeRows+`
+	  WHERE r.audience = $1 AND ($2 = '' OR r.role = $2) ORDER BY r.role, m.scope`, audience, role)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +148,8 @@ func (db *DB) RoleScopes(ctx context.Context, audience, role string) ([]RoleScop
 
 // SetRoleScopes replaces the scopes of role in audience with scopes, in one
 // transaction. Rows that stay keep granted_by and granted_ms; new rows get
-// grantedBy and nowMs. It gives the new rows of role in audience, by
+// grantedBy and nowMs. With no scopes, the role stays a role of audience
+// that maps to no scopes. It gives the new rows of role in audience, by
 // scope. An audience that does not exist gives ErrNotFound.
 func (db *DB) SetRoleScopes(ctx context.Context, audience, role string, scopes []string, grantedBy string, nowMs int64) ([]RoleScope, error) {
 	var out []RoleScope
@@ -151,6 +158,10 @@ func (db *DB) SetRoleScopes(ctx context.Context, audience, role string, scopes [
 		var name string
 		if err := tx.QueryRow(ctx, `SELECT name FROM audiences WHERE name = $1 FOR KEY SHARE`, audience).Scan(&name); err != nil {
 			return notFound(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO audience_roles (audience, role, granted_by, granted_ms) VALUES ($1, $2, $3, $4)
+		  ON CONFLICT (audience, role) DO NOTHING`, audience, role, grantedBy, nowMs); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM audience_role_scopes WHERE audience = $1 AND role = $2
 		  AND NOT (scope = ANY($3::text[]))`, audience, role, list(scopes)); err != nil {
@@ -161,8 +172,8 @@ func (db *DB) SetRoleScopes(ctx context.Context, audience, role string, scopes [
 		  ON CONFLICT (audience, role, scope) DO NOTHING`, audience, role, grantedBy, nowMs, list(scopes)); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `SELECT `+roleScopeCols+` FROM audience_role_scopes
-		  WHERE audience = $1 AND role = $2 ORDER BY scope`, audience, role)
+		rows, err := tx.Query(ctx, roleScopeRows+`
+		  WHERE r.audience = $1 AND r.role = $2 ORDER BY m.scope`, audience, role)
 		if err != nil {
 			return err
 		}
@@ -170,6 +181,17 @@ func (db *DB) SetRoleScopes(ctx context.Context, audience, role string, scopes [
 		return err
 	})
 	return out, err
+}
+
+// HasAudienceRole reports whether a current role of subject is a role of
+// audience: a role that set-role-scopes mapped in audience, also to no
+// scopes.
+func (db *DB) HasAudienceRole(ctx context.Context, subject, audience string) (bool, error) {
+	var ok bool
+	err := db.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM roles r
+	  JOIN audience_roles m ON m.role = r.role
+	  WHERE r.subject = $1 AND m.audience = $2)`, subject, audience).Scan(&ok)
+	return ok, err
 }
 
 // ScopesFor gives the scopes that the current roles of subject map to in

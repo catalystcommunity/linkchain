@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -503,6 +504,90 @@ func TestExchangeRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, tc.run)
 	}
+}
+
+// A role that set-role-scopes maps to an empty list is a role of the
+// audience: exchange gives a token with an empty scope claim, and
+// list-role-scopes shows the role with an empty scope. A role with no row
+// for the audience stays refused (docs/design.md sections 6.2 and 12.2).
+func TestExchangeRoleWithNoScopes(t *testing.T) {
+	e := exchangeSetup(t)
+	ctx := context.Background()
+	adm := e.cred(root)
+	e.grant("runner:empty", "app.empty")
+	e.grant(alice, "app.empty")
+	e.grant("runner:nomap", "app.nomap")
+	cred := e.mustMint("runner:empty", time.Hour).Credential
+	person := *e.signIn().Credential
+
+	// No row for app.empty: refused.
+	_, err := e.exchange(cred, client)
+	e.wantRefused(t, "no row", err, 403, "subject_not_permitted", "runner:empty has no role of the audience app", "runner:empty")
+
+	// setEmpty maps app.empty to an empty list, and checks the response and
+	// the lists of the role map.
+	setEmpty := func(what string) {
+		t.Helper()
+		set, err := adm.SetRoleScopes(ctx, api.SetRoleScopesRequest{Audience: client, Role: "app.empty", Scopes: []string{}})
+		if err != nil {
+			t.Fatalf("%s: set-role-scopes: %v", what, err)
+		}
+		if len(set.RoleScopes) != 1 {
+			t.Fatalf("%s: set-role-scopes = %+v, want one row", what, set)
+		}
+		if r := set.RoleScopes[0]; r.Audience != client || r.Role != "app.empty" || r.Scope != "" || r.GrantedBy != root {
+			t.Fatalf("%s: set-role-scopes row = %+v", what, r)
+		}
+		one, err := adm.ListRoleScopes(ctx, api.ListRoleScopesRequest{Audience: client, Role: ptr("app.empty")})
+		if err != nil || !reflect.DeepEqual(one, set) {
+			t.Fatalf("%s: list-role-scopes of app.empty = %+v, %v; want %+v", what, one, err, set)
+		}
+		all, err := adm.ListRoleScopes(ctx, api.ListRoleScopesRequest{Audience: client})
+		if err != nil || !slices.Contains(all.RoleScopes, set.RoleScopes[0]) {
+			t.Fatalf("%s: list-role-scopes of app = %+v, %v; want the row %+v", what, all, err, set.RoleScopes[0])
+		}
+	}
+	// wantEmpty exchanges each credential and checks that the token has an
+	// empty scope claim.
+	wantEmpty := func(what string) {
+		t.Helper()
+		for _, c := range []string{cred, person} {
+			r := e.mustExchange(c, client)
+			if r.Scope == nil || len(r.Scope) != 0 {
+				t.Fatalf("%s: scope of the response = %#v, want []", what, r.Scope)
+			}
+			if tc := e.claims(r.Token, client, r.ExpiresMs); tc.Scope != "" {
+				t.Fatalf("%s: scope of the token = %q, want empty", what, tc.Scope)
+			}
+			payload, err := base64.RawURLEncoding.DecodeString(strings.Split(r.Token, ".")[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(payload), `"scope":""`) {
+				t.Fatalf("%s: the token has no empty scope claim: %s", what, payload)
+			}
+		}
+	}
+
+	setEmpty("empty list")
+	wantEmpty("empty list")
+	// A requested scope is still not permitted.
+	_, err = e.exchange(cred, client, "x:read")
+	e.wantRefused(t, "requested scope", err, 403, "scope_not_allowed", "runner:empty cannot get these scopes of app: x:read", "runner:empty")
+	// A role with no row for the audience stays refused.
+	_, err = e.exchange(e.mustMint("runner:nomap", time.Hour).Credential, client)
+	e.wantRefused(t, "role with no row", err, 403, "subject_not_permitted", "runner:nomap has no role of the audience app", "runner:nomap")
+
+	// The list changes to one scope, and back to empty.
+	if _, err := adm.SetRoleScopes(ctx, api.SetRoleScopesRequest{Audience: client, Role: "app.empty", Scopes: []string{"x:read"}}); err != nil {
+		t.Fatal(err)
+	}
+	r := e.mustExchange(cred, client)
+	if tc := e.claims(r.Token, client, r.ExpiresMs); !reflect.DeepEqual(r.Scope, []string{"x:read"}) || tc.Scope != "x:read" {
+		t.Fatalf("one scope: response %v, token %q", r.Scope, tc.Scope)
+	}
+	setEmpty("back to empty")
+	wantEmpty("back to empty")
 }
 
 // A token of another audience is not a credential, even when it is good;

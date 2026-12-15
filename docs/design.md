@@ -337,9 +337,14 @@ owners, policy_ref, created_ms, created_by)`
 - `owners`: the subjects that can change the role map of the audience.
 - `policy_ref`: empty in slice 1. Reserved for section 11.
 
-The role map is `audience_role_scopes(audience, role, scope, granted_by,
-granted_ms)`. Only an owner of the audience, or a holder of
-`linkchain:admin`, can change it.
+The role map is `audience_roles(audience, role, granted_by, granted_ms)`
+and `audience_role_scopes(audience, role, scope, granted_by, granted_ms)`.
+Only an owner of the audience, or a holder of `linkchain:admin`, can
+change it. `set-role-scopes` gives the role a row in `audience_roles`,
+also with an empty list: a role mapped to no scopes is a role of the
+audience, and `exchange` gives its subject a token with an empty `scope`.
+`list-role-scopes` shows such a role as one row with an empty `scope`. A
+role with no row in `audience_roles` is not a role of the audience.
 
 Why owners: without them, any holder of the role editor could add rights
 for any subject in every system.
