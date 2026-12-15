@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,7 +24,20 @@ const (
 	// Stubs of tools/gen-check.sh.
 	genCheckOK   = "#!/bin/sh\necho GEN-CHECK RAN\n"
 	genCheckFail = "#!/bin/sh\necho generated code differs from the contract: api/types.gen.go\nexit 1\n"
+	// A stub of tools/test-db.sh: it runs the command after -- with a
+	// database URL, as the real script does after it starts PostgreSQL.
+	testDBStub = "#!/bin/sh\n[ \"$1\" = -- ] || exit 2\nshift\necho TEST-DB RAN >&2\nexport LINKCHAIN_TEST_DATABASE_URL=postgres://stub\nexec \"$@\"\n"
+	// A stub of tools/test-db.sh whose PostgreSQL does not start.
+	testDBFail = "#!/bin/sh\necho tools/test-db.sh found no free port from 55500 up >&2\nexit 1\n"
 )
+
+// dbTest is a root test that passes only when LINKCHAIN_TEST_DATABASE_URL
+// has the value want.
+func dbTest(want string) string {
+	return "package main\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\n" +
+		"func TestDB(t *testing.T) {\n\tif got := os.Getenv(\"LINKCHAIN_TEST_DATABASE_URL\"); got != " +
+		strconv.Quote(want) + " {\n\t\tt.Fatalf(\"LINKCHAIN_TEST_DATABASE_URL = %q\", got)\n\t}\n}\n"
+}
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
@@ -46,6 +60,7 @@ func repo(t *testing.T) string {
 	}
 	writeFile(t, filepath.Join(dir, "tools", "check.sh"), string(script))
 	writeFile(t, filepath.Join(dir, "tools", "gen-check.sh"), genCheckOK)
+	writeFile(t, filepath.Join(dir, "tools", "test-db.sh"), testDBStub)
 	writeFile(t, filepath.Join(dir, "go.mod"), "module example.local/root\n\ngo 1.27.0\n")
 	writeFile(t, filepath.Join(dir, "main.go"), goodMain)
 	writeFile(t, filepath.Join(dir, "main_test.go"), goodTest)
@@ -67,11 +82,140 @@ func runCmd(t *testing.T, cmd *exec.Cmd) (int, string) {
 	return 0, string(out)
 }
 
-func check(t *testing.T, dir string) (int, string) {
+// checkEnv is the environment of this test without the settings that
+// choose the database of check.sh: no LINKCHAIN_TEST_DATABASE_URL, no
+// TEST_DB, and no directory with initdb or pg_ctl on PATH. extraPath goes
+// first on PATH, and env is added.
+func checkEnv(extraPath string, env ...string) []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		key, value, _ := strings.Cut(kv, "=")
+		switch key {
+		case "LINKCHAIN_TEST_DATABASE_URL", "TEST_DB":
+			continue
+		case "PATH":
+			var dirs []string
+			if extraPath != "" {
+				dirs = append(dirs, extraPath)
+			}
+			for _, d := range filepath.SplitList(value) {
+				if !isFile(filepath.Join(d, "initdb")) && !isFile(filepath.Join(d, "pg_ctl")) {
+					dirs = append(dirs, d)
+				}
+			}
+			kv = "PATH=" + strings.Join(dirs, string(filepath.ListSeparator))
+		}
+		out = append(out, kv)
+	}
+	return append(append(out, "GOWORK=off"), env...)
+}
+
+func isFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func checkWith(t *testing.T, dir string, env []string) (int, string) {
 	t.Helper()
 	cmd := exec.Command("/bin/sh", filepath.Join(dir, "tools", "check.sh"))
-	cmd.Env = append(os.Environ(), "GOWORK=off")
+	cmd.Env = env
 	return runCmd(t, cmd)
+}
+
+// check runs check.sh with no database settings.
+func check(t *testing.T, dir string) (int, string) {
+	t.Helper()
+	return checkWith(t, dir, checkEnv(""))
+}
+
+// fakePostgresBin makes a directory with stub initdb and pg_ctl.
+func fakePostgresBin(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	for _, name := range []string{"initdb", "pg_ctl"} {
+		writeFile(t, filepath.Join(bin, name), "#!/bin/sh\nexit 0\n")
+		if err := os.Chmod(filepath.Join(bin, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bin
+}
+
+// check.sh chooses the database of the tests: the given URL, a throwaway
+// PostgreSQL of tools/test-db.sh (with TEST_DB=1, or with initdb and pg_ctl
+// on PATH), or none.
+func TestCheckDatabase(t *testing.T) {
+	cases := []struct {
+		name     string
+		testDB   string // the tools/test-db.sh of the repository
+		env      func(t *testing.T) []string
+		wantURL  string // LINKCHAIN_TEST_DATABASE_URL of the go tests
+		wantCode int
+		want     []string // in the output
+	}{
+		{"url set", testDBStub, func(t *testing.T) []string {
+			return checkEnv("", "LINKCHAIN_TEST_DATABASE_URL=postgres://given")
+		}, "postgres://given", 0, []string{"database tests: run (LINKCHAIN_TEST_DATABASE_URL is set)\n"}},
+		{"TEST_DB=1", testDBStub, func(t *testing.T) []string {
+			return checkEnv("", "TEST_DB=1")
+		}, "postgres://stub", 0, []string{"database tests: run (TEST_DB=1, throwaway PostgreSQL)\n", "TEST-DB RAN"}},
+		{"TEST_DB=1, no database", testDBFail, func(t *testing.T) []string {
+			return checkEnv("", "TEST_DB=1")
+		}, "", 1, []string{"found no free port"}},
+		{"postgres on PATH", testDBStub, func(t *testing.T) []string {
+			return checkEnv(fakePostgresBin(t))
+		}, "postgres://stub", 0, []string{"database tests: run (throwaway PostgreSQL)\n", "TEST-DB RAN"}},
+		{"postgres on PATH does not start", testDBFail, func(t *testing.T) []string {
+			return checkEnv(fakePostgresBin(t))
+		}, "", 0, []string{"database tests: skipped (PostgreSQL did not start: tools/test-db.sh found no free port from 55500 up)\n"}},
+		{"no postgres", testDBStub, func(t *testing.T) []string {
+			return checkEnv("")
+		}, "", 0, []string{"database tests: skipped (no PostgreSQL"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := repo(t)
+			writeFile(t, filepath.Join(dir, "tools", "test-db.sh"), tc.testDB)
+			writeFile(t, filepath.Join(dir, "db_test.go"), dbTest(tc.wantURL))
+			code, out := checkWith(t, dir, tc.env(t))
+			if (code == 0) != (tc.wantCode == 0) {
+				t.Fatalf("exit %d, want %d:\n%s", code, tc.wantCode, out)
+			}
+			passed := strings.Contains(out, "ALL CHECKS PASSED")
+			if passed != (tc.wantCode == 0) {
+				t.Fatalf("ALL CHECKS PASSED in the output: %v, want %v:\n%s", passed, tc.wantCode == 0, out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Fatalf("output has no %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
+// The real tools/test-db.sh starts a PostgreSQL that answers at
+// LINKCHAIN_TEST_DATABASE_URL while the command runs, and exits with the
+// status of the command.
+func TestTestDBScript(t *testing.T) {
+	code, out := runCmd(t, exec.Command("bash", "test-db.sh"))
+	if code != 2 || !strings.Contains(out, "tools/test-db.sh -- COMMAND...") {
+		t.Fatalf("without --: exit %d, want 2 and the usage:\n%s", code, out)
+	}
+	initdb, err := exec.LookPath("initdb")
+	if err != nil {
+		t.Skip("no initdb on PATH")
+	}
+	isReady := filepath.Join(filepath.Dir(initdb), "pg_isready")
+	code, out = runCmd(t, exec.Command("bash", "test-db.sh", "--", "sh", "-c",
+		`"$0" -q -d "$LINKCHAIN_TEST_DATABASE_URL" && printf 'URL=%s\n' "$LINKCHAIN_TEST_DATABASE_URL"`, isReady))
+	if code != 0 || !strings.Contains(out, "URL=postgres://linkchain@127.0.0.1:") {
+		t.Fatalf("exit %d, want 0 and a URL of a server that answers:\n%s", code, out)
+	}
+	code, out = runCmd(t, exec.Command("bash", "test-db.sh", "--", "sh", "-c", "exit 7"))
+	if code != 7 {
+		t.Fatalf("exit %d, want the status 7 of the command:\n%s", code, out)
+	}
 }
 
 func TestCheckPasses(t *testing.T) {
