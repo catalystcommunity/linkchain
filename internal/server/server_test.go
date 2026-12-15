@@ -248,9 +248,10 @@ func (e env) pollCode(id string, waitMs uint64, code string) api.PollLoginRespon
 var pageCodeRE = regexp.MustCompile(`lcd_[A-Za-z0-9_-]{43}`)
 
 // groupedCode is the code as the code page shows it: in groups of 4
-// characters.
+// characters, with the prefix "lcd_" in the first group.
 func groupedCode(code string) string {
-	g := ""
+	g := "<span>" + code[:8] + "</span>"
+	code = code[8:]
 	for len(code) > 4 {
 		g += "<span>" + code[:4] + "</span>"
 		code = code[4:]

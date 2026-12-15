@@ -105,7 +105,7 @@ func TestPages(t *testing.T) {
 			"Continue to LinkKeys"}},
 		{"code", code, "3 Back to app", []string{
 			"<h1>Signed in as Alice</h1>", "Go back to app and paste this code.",
-			`<div class="code" role="group" aria-label="sign-in code"><code><span>lcd_</span><span>AbCd</span><span>EfGh</span><span>IjKl</span><span>MnOp</span><span>QrSt</span><span>UvWx</span><span>Yz01</span><span>2345</span><span>6789</span><span>-_vw</span><span>xyz</span></code></div>`,
+			`<div class="code" role="group" aria-label="sign-in code"><code><span>lcd_AbCd</span><span>EfGh</span><span>IjKl</span><span>MnOp</span><span>QrSt</span><span>UvWx</span><span>Yz01</span><span>2345</span><span>6789</span><span>-_vw</span><span>xyz</span></code></div>`,
 			`data-code="` + testCode + `">Copy code</button>`,
 			"The code works one time, for the next 10 minutes.",
 			`b.textContent="Copied"`, `2000)`}},
@@ -234,16 +234,25 @@ func TestCodeGroups(t *testing.T) {
 		{"abcde", []string{"abcd", "e"}}, // past it
 		{"abcdefgh", []string{"abcd", "efgh"}},
 		{"abcdefghi", []string{"abcd", "efgh", "i"}},
+		// The prefix stays with the first group.
+		{"lcd_", []string{"lcd_"}},
+		{"lcd_abc", []string{"lcd_abc"}},
+		{"lcd_abcd", []string{"lcd_abcd"}},       // at the group size
+		{"lcd_abcde", []string{"lcd_abcd", "e"}}, // past it
+		{"lcd_abcdefgh", []string{"lcd_abcd", "efgh"}},
+		{"lcd_abcdefghi", []string{"lcd_abcd", "efgh", "i"}},
+		{"lcdabcde", []string{"lcda", "bcde"}}, // not the prefix
+		{"xlcd_abcd", []string{"xlcd", "_abc", "d"}},
 	} {
 		if got := codeGroups(tc.code); !slices.Equal(got, tc.want) {
 			t.Errorf("codeGroups(%q) = %q, want %q", tc.code, got, tc.want)
 		}
 	}
 	g := codeGroups(testCode)
-	if len(testCode) != 47 || len(g) != 12 || len(g[11]) != 3 || strings.Join(g, "") != testCode {
+	if len(testCode) != 47 || len(g) != 11 || g[0] != "lcd_AbCd" || g[10] != "xyz" || strings.Join(g, "") != testCode {
 		t.Fatalf("codeGroups(%q) = %q", testCode, g)
 	}
-	for _, s := range g[:11] {
+	for _, s := range g[1:10] {
 		if len(s) != codeGroup {
 			t.Fatalf("group %q is not %d characters", s, codeGroup)
 		}
