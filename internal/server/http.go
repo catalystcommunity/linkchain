@@ -18,9 +18,9 @@ import (
 	"github.com/catalystcommunity/linkchain/internal/store"
 )
 
-// Handler gives the routes of the sign-in: the TokenService at /rpc/, and
-// /login/start and /login/callback. Each request has a body of at most
-// MaxBody bytes.
+// Handler gives the routes of linkchain: the TokenService and the
+// AdminService at /rpc/, and /login/start and /login/callback. Each request
+// has a body of at most MaxBody bytes.
 func (s *Service) Handler() http.Handler {
 	rs := &rpc.Server{
 		Verifier:  verifier{s},
@@ -29,6 +29,7 @@ func (s *Service) Handler() http.Handler {
 		Log:       s.log(),
 	}
 	rs.Register("TokenService", api.TokenServiceOps(s))
+	rs.Register("AdminService", api.AdminServiceOps(s))
 	m := http.NewServeMux()
 	m.Handle("/rpc/", s.cors(rs))
 	m.HandleFunc("GET /login/start", s.startPage)

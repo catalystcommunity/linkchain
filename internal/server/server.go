@@ -2,7 +2,8 @@
 // section 8): the TokenService operations begin-login, poll-login,
 // who-am-i, and end-session, and the browser routes /login/start and
 // /login/callback. It is the port of the sign-in of Magi's identity
-// primitive.
+// primitive. It also implements the AdminService operations of roles,
+// audiences, role maps, and owner slugs (admin.go, section 7.2).
 //
 // The flow and its bindings (section 8.1):
 //
