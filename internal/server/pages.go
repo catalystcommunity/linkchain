@@ -32,6 +32,10 @@ const (
 // codeGroup is the number of characters of each group of the shown code.
 const codeGroup = 4
 
+// codePrefix is the start of each code. The code page shows it with the
+// first group, so it does not look like a word of its own.
+const codePrefix = "lcd_"
+
 // pageCSS is the one inline style. The custom properties are the Zest
 // design tokens (catalystcommunity/zest, packages/design-tokens), so the
 // pages fit the components of the org. The CSP allows it by its hash.
@@ -214,11 +218,17 @@ func (v view) Steps() []step {
 }
 
 // codeGroups splits code into groups of codeGroup characters for reading.
+// A codePrefix stays with the first group: "lcd_AbCd", "EfGh", ...
 func codeGroups(code string) []string {
+	start := 0
+	if strings.HasPrefix(code, codePrefix) {
+		start = len(codePrefix)
+	}
 	var out []string
-	for len(code) > codeGroup {
-		out = append(out, code[:codeGroup])
-		code = code[codeGroup:]
+	for len(code) > start+codeGroup {
+		out = append(out, code[:start+codeGroup])
+		code = code[start+codeGroup:]
+		start = 0
 	}
 	if code != "" {
 		out = append(out, code)
