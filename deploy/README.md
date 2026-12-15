@@ -17,6 +17,32 @@ the files. The public URL needs an https proxy or ingress in front of the
 Service; it is not part of these files. When that proxy sets
 `X-Forwarded-For`, put its addresses in `LINKCHAIN_TRUSTED_PROXIES`.
 
+## The proxy in front of linkchain
+
+A `poll-login` request can wait for 10 seconds. The proxy stops a request
+after its request timeout. Many proxies have a timeout of 15 seconds.
+Then the client gets the status 504, but linkchain has no fault.
+
+1. Set a request timeout of 15 seconds or more on the proxy for the
+   routes `/rpc/`. For example, for a Gateway API `HTTPRoute`:
+
+   ```yaml
+   rules:
+     - matches:
+         - path:
+             type: PathPrefix
+             value: /rpc/
+       timeouts:
+         request: 60s
+         backendRequest: 60s
+   ```
+
+2. Put the addresses of the proxy pods in `LINKCHAIN_TRUSTED_PROXIES`.
+   For Contour, use the pod network of the Envoy pods (for example
+   `10.244.0.0/16`). The rate limit then uses the client address from
+   `X-Forwarded-For`. If this variable does not include the proxy pods,
+   the rate limit uses the address of the proxy for all clients.
+
 ## Secrets to make
 
 linkchain reads its secrets from files, never from the environment. Make

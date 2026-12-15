@@ -42,7 +42,9 @@ BeginLoginResponse = {
 ;;; Caller: the holder of login_id. status is "pending", "needs_code",
 ;;; "complete", or "failed". needs_code: the browser sign-in is complete;
 ;;; poll again with code. The credential comes one time, with the correct
-;;; code. wait_ms is the longest wait for a change (a long poll).
+;;; code. wait_ms is the longest wait for a change (a long poll). The
+;;; server waits at most 10000 ms: a larger wait_ms waits 10000 ms, with
+;;; no error. A proxy in front of linkchain then does not cut the poll.
 PollLoginRequest = { login_id: text, ? wait_ms: uint, ? code: text }
 PollLoginResponse = {
   status: text,

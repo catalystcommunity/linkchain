@@ -637,6 +637,67 @@ func TestAdmission(t *testing.T) {
 	wantErr(t, "unknown login", err, 404, "unknown login")
 }
 
+// poll-login waits at most 10 s: a wait_ms of 10000 waits 10 s, and a
+// larger wait_ms (60000) or no wait_ms waits 10 s too, with no error. A
+// proxy in front of linkchain (often a 15 s timeout) then does not cut it.
+func TestPollWaitCap(t *testing.T) {
+	e := setup(t)
+	r := e.begin("alice@example.local")
+	cases := []struct {
+		name string
+		wait *uint64
+	}{
+		{"at 10000", ptr(uint64(10000))},
+		{"past, 60000", ptr(uint64(60000))},
+		{"no wait_ms", nil},
+	}
+	var wg sync.WaitGroup
+	for _, tc := range cases {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			p, err := e.client("").PollLogin(context.Background(), api.PollLoginRequest{LoginId: r.LoginId, WaitMs: tc.wait})
+			took := time.Since(start)
+			if err != nil || p.Status != "pending" {
+				t.Errorf("%s: poll = %+v, %v", tc.name, p, err)
+			}
+			if took < 10*time.Second || took > 11*time.Second {
+				t.Errorf("%s: the poll took %v, want 10 s", tc.name, took)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// A client that cancels a long poll is not a server fault: the log has the
+// INFO line "rpc canceled by the client" with the op, and no ERROR line.
+func TestPollCanceledByClient(t *testing.T) {
+	e := setup(t)
+	r := e.begin("alice@example.local")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	w := uint64(10000)
+	if _, err := e.client("").PollLogin(ctx, api.PollLoginRequest{LoginId: r.LoginId, WaitMs: &w}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("poll: %v, want the deadline of the client", err)
+	}
+	// The handler ends after the client is gone.
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(e.logs.String(), "rpc canceled by the client"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("no canceled line in the log:\n%s", e.logs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.hs.Close() // waits for the handler
+	lines := logLines(t, e.logs.String())
+	wantLogLine(t, lines, "rpc canceled by the client", "level", "INFO", "op", "TokenService/poll-login")
+	for _, l := range lines {
+		if l["level"] == "ERROR" || l["msg"] == "rpc" && l["op"] == "TokenService/poll-login" {
+			t.Fatalf("log line %v for a canceled poll", l)
+		}
+	}
+}
+
 // A begin-login request with only the required field: the encoder leaves
 // out identity_hint and return_url, and the person gives the identity on
 // the start page.
