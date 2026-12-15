@@ -1,0 +1,18 @@
+# The one CI job of linkchain: tools/check.sh (gofmt, go vet, go test for
+# the root module and each tools/ module). The job name is the status name
+# on the commit.
+name: "Reactorcide Checks"
+description: "gofmt, go vet, and go test (tools/check.sh)"
+
+triggers:
+  events:
+    - push
+    - pull_request_opened
+    - pull_request_updated
+
+job:
+  image: "golang:1.27-bookworm"
+  # Run the check.sh of the source checkout, which is the triggering
+  # revision. check.sh changes to the root of its own checkout.
+  command: 'sh -eu -c ''cd "${REACTORCIDE_CODE_DIR:-/job/src}" && sh tools/check.sh'''
+  timeout: 1800
