@@ -467,7 +467,9 @@ func (s *Service) SetRoleScopes(ctx context.Context, req api.SetRoleScopesReques
 	}
 	scopes := make([]string, 0, len(rs))
 	for _, r := range rs {
-		scopes = append(scopes, r.Scope)
+		if r.Scope != "" {
+			scopes = append(scopes, r.Scope)
+		}
 	}
 	s.log().Info("role scopes set", "by", a.sub, "audience", req.Audience, "role", req.Role, "scopes", scopes)
 	return roleScopes(rs), nil

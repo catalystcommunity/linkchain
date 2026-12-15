@@ -683,6 +683,104 @@ func TestScopesFor(t *testing.T) {
 	}
 }
 
+// A role that set-role-scopes maps to an empty list keeps a row in
+// audience_roles, and no row in audience_role_scopes: it is a role of the
+// audience with no scopes. The list shows it as one row with an empty
+// scope. A role with no row is not a role of the audience.
+func TestSetRoleScopesEmptyList(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	if _, err := db.PutAudience(ctx, Audience{Name: "magi", Alg: "ML-DSA-44", MaxTTLMs: 3600000, CreatedBy: "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetSubjectRoles(ctx, alice, []string{"linkchain.admin"}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetSubjectRoles(ctx, bob, []string{"unmapped"}, "admin", 1); err != nil {
+		t.Fatal(err)
+	}
+	// rows gives the rows of linkchain.admin in magi in the two tables.
+	rows := func() (roles, scopes int) {
+		t.Helper()
+		if err := db.pool.QueryRow(ctx, `SELECT
+		  (SELECT count(*) FROM audience_roles WHERE audience = 'magi' AND role = 'linkchain.admin'),
+		  (SELECT count(*) FROM audience_role_scopes WHERE audience = 'magi' AND role = 'linkchain.admin')`).Scan(&roles, &scopes); err != nil {
+			t.Fatal(err)
+		}
+		return roles, scopes
+	}
+	// check checks the role map of magi, the scopes of alice, and that
+	// alice has a role of magi.
+	check := func(what string, out []RoleScope, want []RoleScope, wantScopes []string) {
+		t.Helper()
+		if !reflect.DeepEqual(out, want) {
+			t.Fatalf("%s: set gives %+v, want %+v", what, out, want)
+		}
+		for _, role := range []string{"", "linkchain.admin"} {
+			got, err := db.RoleScopes(ctx, "magi", role)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: RoleScopes(magi, %q) = %+v, %v; want %+v", what, role, got, err, want)
+			}
+		}
+		got, err := db.ScopesFor(ctx, alice, "magi")
+		if err != nil || len(got) != len(wantScopes) || (len(got) > 0 && !reflect.DeepEqual(got, wantScopes)) {
+			t.Fatalf("%s: ScopesFor(alice, magi) = %v, %v; want %v", what, got, err, wantScopes)
+		}
+		if ok, err := db.HasAudienceRole(ctx, alice, "magi"); err != nil || !ok {
+			t.Fatalf("%s: HasAudienceRole(alice, magi) = %v, %v; want true", what, ok, err)
+		}
+	}
+
+	// No row: no role of magi.
+	if r, s := rows(); r != 0 || s != 0 {
+		t.Fatalf("before the set: %d rows of the role, %d rows of scopes; want 0 and 0", r, s)
+	}
+	for _, sub := range []string{alice, bob, magi} {
+		if ok, err := db.HasAudienceRole(ctx, sub, "magi"); err != nil || ok {
+			t.Fatalf("HasAudienceRole(%s, magi) with no row = %v, %v; want false", sub, ok, err)
+		}
+	}
+
+	empty := RoleScope{Audience: "magi", Role: "linkchain.admin", Scope: "", GrantedBy: "first", GrantedMs: 10}
+	out, err := db.SetRoleScopes(ctx, "magi", "linkchain.admin", []string{}, "first", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("empty list", out, []RoleScope{empty}, nil)
+	if r, s := rows(); r != 1 || s != 0 {
+		t.Fatalf("empty list: %d rows of the role, %d rows of scopes; want 1 and 0", r, s)
+	}
+	for _, sub := range []string{bob, magi} {
+		if ok, err := db.HasAudienceRole(ctx, sub, "magi"); err != nil || ok {
+			t.Fatalf("HasAudienceRole(%s, magi) = %v, %v; want false", sub, ok, err)
+		}
+	}
+
+	// The list changes to one scope, and back to empty.
+	out, err = db.SetRoleScopes(ctx, "magi", "linkchain.admin", []string{"a:read"}, "second", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("one scope", out, []RoleScope{{Audience: "magi", Role: "linkchain.admin", Scope: "a:read", GrantedBy: "second", GrantedMs: 20}}, []string{"a:read"})
+	if r, s := rows(); r != 1 || s != 1 {
+		t.Fatalf("one scope: %d rows of the role, %d rows of scopes; want 1 and 1", r, s)
+	}
+	out, err = db.SetRoleScopes(ctx, "magi", "linkchain.admin", nil, "third", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("back to empty", out, []RoleScope{empty}, nil)
+	if r, s := rows(); r != 1 || s != 0 {
+		t.Fatalf("back to empty: %d rows of the role, %d rows of scopes; want 1 and 0", r, s)
+	}
+
+	// The migration gave the seeded role linkchain.admin its row in
+	// linkchain.
+	if ok, err := db.HasAudienceRole(ctx, alice, "linkchain"); err != nil || !ok {
+		t.Fatalf("HasAudienceRole(alice, linkchain) = %v, %v; want true", ok, err)
+	}
+}
+
 func TestAudiences(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()

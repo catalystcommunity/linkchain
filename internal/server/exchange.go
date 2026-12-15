@@ -129,8 +129,16 @@ func (s *Service) Exchange(ctx context.Context, req api.ExchangeRequest) (api.Ex
 				return api.ExchangeResponse{}, s.refuse(c.Sub, 403, "subject_not_permitted", "people of %s cannot get a token of %s", domain, a.Name)
 			}
 		}
+		// A role that maps to no scopes is a role of the audience: its
+		// token has an empty scope.
 		if len(raw) == 0 {
-			return api.ExchangeResponse{}, s.refuse(c.Sub, 403, "subject_not_permitted", "%s has no role of the audience %s", c.Sub, a.Name)
+			ok, err := s.cfg.DB.HasAudienceRole(ctx, c.Sub, a.Name)
+			if err != nil {
+				return api.ExchangeResponse{}, err
+			}
+			if !ok {
+				return api.ExchangeResponse{}, s.refuse(c.Sub, 403, "subject_not_permitted", "%s has no role of the audience %s", c.Sub, a.Name)
+			}
 		}
 	}
 	if renewal && !person && rec.Class != store.ClassMachine {

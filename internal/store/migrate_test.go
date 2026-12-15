@@ -168,7 +168,7 @@ func TestMigrateTwice(t *testing.T) {
 		t.Fatalf("first run applied %v, want %v", applied, want)
 	}
 	before := snapshot(t, pool)
-	for _, table := range []string{"subjects", "sessions", "logins", "roles", "audiences", "audience_role_scopes", "owners", "schema_migrations"} {
+	for _, table := range []string{"subjects", "sessions", "logins", "roles", "audiences", "audience_roles", "audience_role_scopes", "owners", "schema_migrations"} {
 		found := false
 		for _, line := range before {
 			if strings.HasPrefix(line, table+".") {

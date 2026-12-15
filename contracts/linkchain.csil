@@ -164,8 +164,10 @@ PutAudienceRequest = {
 }
 
 ;;; One row of the role map of an audience (section 6.2). A scope can have
-;;; the variable {owner} (section 6.5). Caller of the role map operations:
-;;; an owner of the audience, or linkchain:admin.
+;;; the variable {owner} (section 6.5). A role mapped to no scopes has one
+;;; row with an empty scope: it is a role of the audience, and its tokens
+;;; have an empty scope. Caller of the role map operations: an owner of the
+;;; audience, or linkchain:admin.
 RoleScope = {
   audience: text,
   role: text,
@@ -177,8 +179,9 @@ RoleScope = {
 ListRoleScopesRequest = { audience: text, ? role: text }
 ListRoleScopesResponse = { role_scopes: [* RoleScope] }
 ;;; Replaces the scopes of one role in one audience in one transaction.
-;;; Rows that stay keep granted_by and granted_ms. The response has the
-;;; rows of that role.
+;;; Rows that stay keep granted_by and granted_ms. An empty list keeps the
+;;; role a role of the audience, with no scopes. The response has the rows
+;;; of that role.
 SetRoleScopesRequest = { audience: text, role: text, scopes: [* text] }
 
 ;;; Sets the owner slug of a subject (section 6.5). slug matches
