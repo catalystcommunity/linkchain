@@ -1,0 +1,989 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	api "github.com/catalystcommunity/linkchain/api"
+	"github.com/catalystcommunity/linkchain/internal/fakelk"
+	lk "github.com/catalystcommunity/linkchain/internal/linkkeys"
+	"github.com/catalystcommunity/linkchain/internal/rpc"
+	"github.com/catalystcommunity/linkchain/internal/server"
+	"github.com/catalystcommunity/linkchain/internal/store"
+	"github.com/catalystcommunity/linkchain/internal/testenv"
+	"github.com/catalystcommunity/linkchain/internal/token"
+)
+
+// The tests run the sign-in through the real HTTP transport (rpc.Client
+// and the generated client), with a real pinned TLS connection to a fake
+// LinkKeys RP (fakelk), and a disposable database. They are the sign-in
+// tests of Magi's identity primitive, and the tests of the linkchain rules.
+
+const (
+	public  = "https://linkchain.example.local"
+	client  = "app"                       // the audience of the tests
+	appSite = "https://app.example.local" // its redirect origin
+	other   = "other.example"             // a second allowed identity domain
+	aliceID = "0190d2c1-0000-7000-8000-00000000a11c"
+	bobID   = "0190d2c1-0000-7000-8000-000000000b0b"
+)
+
+type env struct {
+	t      *testing.T
+	hs     *httptest.Server
+	db     *store.DB
+	keys   testenv.Keys
+	d      *fakelk.Domain
+	offset *atomic.Int64 // service clock offset in ms
+	logs   *syncBuffer
+}
+
+// syncBuffer collects the log lines of the service.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+type options struct {
+	idle, max time.Duration
+	trusted   []netip.Prefix
+}
+
+func setup(t *testing.T) env { return setupWith(t, options{}) }
+
+func setupWith(t *testing.T, o options) env {
+	t.Helper()
+	ctx := context.Background()
+	db, err := store.Open(ctx, testenv.Database(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+	if _, err := db.PutAudience(ctx, store.Audience{Name: client, Alg: token.MLDSA44, MaxTTLMs: 3600000,
+		AllowedDomains: []string{"example.local", other}, RedirectURIs: []string{appSite, "org.example.app"},
+		CreatedMs: 1, CreatedBy: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	keys := testenv.NewKeys(t)
+	d := fakelk.New(t, "example.local")
+	rt := d.Runtime()
+	if o.idle == 0 {
+		o.idle = 24 * time.Hour
+	}
+	if o.max == 0 {
+		o.max = 720 * time.Hour
+	}
+	var off atomic.Int64
+	logs := &syncBuffer{}
+	svc, err := server.New(server.Config{
+		DB: db, PublicURL: public,
+		LinkKeys:    &lk.Client{RP: lk.NewRpClient(rt.Transport()), RPDomain: rt.RPDomain, DNS: d},
+		Keys:        []*token.Key{keys.Signing},
+		SigningKIDs: map[string]string{token.MLDSA44: keys.Signing.KID()},
+		SessionIdle: o.idle, SessionMax: o.max, TrustedProxies: o.trusted,
+		Now:          func() time.Time { return time.Now().Add(time.Duration(off.Load()) * time.Millisecond) },
+		Log:          slog.New(slog.NewJSONHandler(logs, nil)),
+		PollInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := httptest.NewTLSServer(svc.Handler())
+	t.Cleanup(hs.Close)
+	return env{t: t, hs: hs, db: db, keys: keys, d: d, offset: &off, logs: logs}
+}
+
+func (e env) client(tok string) *api.TokenClient {
+	c := rpc.NewClient(e.hs.URL, rpc.StaticToken(tok))
+	c.HTTP = e.hs.Client()
+	return api.NewTokenClient(c)
+}
+
+// forwardedClient is a client whose requests have X-Forwarded-For xff.
+func (e env) forwardedClient(xff string) *api.TokenClient {
+	c := rpc.NewClient(e.hs.URL, nil)
+	c.HTTP = &http.Client{Transport: xffTransport{e.hs.Client().Transport, xff}}
+	return api.NewTokenClient(c)
+}
+
+type xffTransport struct {
+	base http.RoundTripper
+	xff  string
+}
+
+func (x xffTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("X-Forwarded-For", x.xff)
+	return x.base.RoundTrip(r)
+}
+
+// wantErr checks that err is the service error code with text in its
+// message.
+func wantErr(t *testing.T, what string, err error, code int, text string) {
+	t.Helper()
+	var e *rpc.Error
+	if !errors.As(err, &e) || e.Code != code || !strings.Contains(e.Message, text) {
+		t.Fatalf("%s: err = %v, want %d with %q", what, err, code, text)
+	}
+}
+
+// browser is a cookie-keeping HTTP client that does not follow redirects.
+type browser struct {
+	e  env
+	hc *http.Client
+}
+
+func (e env) browser() *browser {
+	jar, _ := cookiejar.New(nil)
+	hc := &http.Client{Transport: e.hs.Client().Transport, Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return &browser{e, hc}
+}
+
+// do sends a request for a public linkchain URL to the test server. headers
+// are pairs of a name and a value.
+func (b *browser) do(method, publicURL string, form url.Values, headers ...string) (*http.Response, string) {
+	b.e.t.Helper()
+	u := strings.Replace(publicURL, public, b.e.hs.URL, 1)
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, _ := http.NewRequest(method, u, body)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	resp, err := b.hc.Do(req)
+	if err != nil {
+		b.e.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	text, _ := io.ReadAll(resp.Body)
+	return resp, string(text)
+}
+
+func startToken(startURL string) string {
+	return strings.TrimPrefix(startURL, public+"/login/start?t=")
+}
+
+// start opens the start page and continues to the IDP, with identity in
+// the form. It returns the IDP URL.
+func (b *browser) start(startURL, identity string) string {
+	b.e.t.Helper()
+	resp, page := b.do("GET", startURL, nil)
+	if resp.StatusCode != 200 || !strings.Contains(page, "Continue") {
+		b.e.t.Fatalf("start page %d: %s", resp.StatusCode, page)
+	}
+	resp, page = b.do("POST", public+"/login/start", url.Values{"t": {startToken(startURL)}, "identity": {identity}}, "Origin", public)
+	if resp.StatusCode != http.StatusSeeOther {
+		b.e.t.Fatalf("start post %d: %s", resp.StatusCode, page)
+	}
+	return resp.Header.Get("Location")
+}
+
+func (e env) begin(hint string) api.BeginLoginResponse {
+	e.t.Helper()
+	r, err := e.client("").BeginLogin(context.Background(), api.BeginLoginRequest{Client: client, IdentityHint: &hint})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+func (e env) poll(id string, waitMs uint64) api.PollLoginResponse {
+	return e.pollCode(id, waitMs, "")
+}
+
+func (e env) pollCode(id string, waitMs uint64, code string) api.PollLoginResponse {
+	e.t.Helper()
+	req := api.PollLoginRequest{LoginId: id, WaitMs: &waitMs}
+	if code != "" {
+		req.Code = &code
+	}
+	r, err := e.client("").PollLogin(context.Background(), req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+var pageCodeRE = regexp.MustCompile(`lcd_[A-Za-z0-9_-]{43}`)
+
+// redirectCode checks that location is back plus a code, and returns the code.
+func redirectCode(t *testing.T, location, back string) string {
+	t.Helper()
+	u, err := url.Parse(location)
+	code := ""
+	if err == nil {
+		code = u.Query().Get("code")
+		q := u.Query()
+		q.Del("code")
+		u.RawQuery = q.Encode()
+	}
+	b, _ := url.Parse(back)
+	b.RawQuery = b.Query().Encode()
+	if err != nil || u.String() != b.String() || !pageCodeRE.MatchString(code) {
+		t.Fatalf("redirect %q, want %q with a code", location, back)
+	}
+	return code
+}
+
+// login runs a complete browser sign-in of the user userID of
+// example.local, and returns the callback URL used.
+func (e env) login(b *browser, r api.BeginLoginResponse, userID, handle string) (string, *http.Response, string) {
+	e.t.Helper()
+	cb, err := e.d.Authorize(b.start(r.Url, ""), userID, handle)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	resp, page := b.do("GET", cb, nil)
+	return cb, resp, page
+}
+
+// signIn runs a whole sign-in of alice and gives the poll result with the
+// credential.
+func (e env) signIn() api.PollLoginResponse {
+	e.t.Helper()
+	r := e.begin("alice@example.local")
+	_, resp, page := e.login(e.browser(), r, aliceID, "Alice")
+	code := pageCodeRE.FindString(page)
+	if resp.StatusCode != 200 || code == "" {
+		e.t.Fatalf("callback %d: %s", resp.StatusCode, page)
+	}
+	p := e.pollCode(r.LoginId, 0, code)
+	if p.Status != "complete" || p.Credential == nil {
+		e.t.Fatalf("poll = %+v", p)
+	}
+	return p
+}
+
+// verifyCredential checks the credential with the token package, as a
+// verifier of the audience linkchain does.
+func (e env) verifyCredential(credential string) token.Claims {
+	e.t.Helper()
+	c, err := token.Verify(credential, token.Config{Alg: token.MLDSA44, Issuer: public, Audience: server.Audience,
+		Keys: []*token.Key{e.keys.Signing.Public()}})
+	if err != nil {
+		e.t.Fatalf("the credential does not verify: %v", err)
+	}
+	return c
+}
+
+func str(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func TestLoginSuccessAndCredentialOnce(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	alice := "user:" + aliceID + "@example.local"
+	r := e.begin("Alice@Example.Local")
+	if !strings.HasPrefix(r.LoginId, "lgn_") || !strings.HasPrefix(r.Url, public+"/login/start?t=lst_") ||
+		time.Until(time.UnixMilli(int64(r.ExpiresMs))) > server.LoginTTL || strings.Contains(r.Url, r.LoginId) {
+		t.Fatalf("begin = %+v", r)
+	}
+	if p := e.poll(r.LoginId, 0); p.Status != "pending" || p.Credential != nil {
+		t.Fatalf("poll before login = %+v", p)
+	}
+	b := e.browser()
+	_, page := b.do("GET", r.Url, nil)
+	if !strings.Contains(page, client) || !strings.Contains(page, "alice@example.local") {
+		t.Fatalf("start page: %s", page)
+	}
+
+	// A long poll returns when the callback completes.
+	got := make(chan api.PollLoginResponse, 1)
+	go func() {
+		w := uint64(10000)
+		p, _ := e.client("").PollLogin(ctx, api.PollLoginRequest{LoginId: r.LoginId, WaitMs: &w})
+		got <- p
+	}()
+	cb, resp, page := e.login(b, r, aliceID, "Alice")
+	if resp.StatusCode != 200 || !strings.Contains(page, "Signed in as Alice") {
+		t.Fatalf("callback %d: %s", resp.StatusCode, page)
+	}
+	if p := <-got; p.Status != "needs_code" || p.Credential != nil {
+		t.Fatalf("poll without code = %+v", p)
+	}
+	code := pageCodeRE.FindString(page)
+	if code == "" {
+		t.Fatalf("no code on the page: %s", page)
+	}
+	// The page shows only the last 6 characters; the full code is only in
+	// the Copy button.
+	if strings.Count(page, code) != 1 || !strings.Contains(page, `data-code="`+code+`"`) || !strings.Contains(page, "••••••••"+code[len(code)-6:]) {
+		t.Fatalf("code is not masked: %s", page)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'nonce-") {
+		t.Fatalf("csp = %q", csp)
+	}
+	p := e.pollCode(r.LoginId, 0, code)
+	if p.Status != "complete" || p.Credential == nil || str(p.Subject) != alice {
+		t.Fatalf("poll = %+v", p)
+	}
+	if again := e.pollCode(r.LoginId, 0, code); again.Status != "complete" || again.Credential != nil {
+		t.Fatalf("second poll = %+v", again)
+	}
+
+	// The credential verifies: aud and client_id linkchain, iss the public
+	// URL, the sid of a new session, and exp at the idle end of the session.
+	c := e.verifyCredential(*p.Credential)
+	if c.Sub != alice || c.ClientID != server.Audience || c.Scope != "" || c.Name != "Alice" || c.Sid == "" || c.Jti == "" {
+		t.Fatalf("claims = %+v", c)
+	}
+	sess, err := e.db.GetSession(ctx, c.Sid)
+	if err != nil || sess.Subject != alice || sess.Name != "Alice" || !sess.Active(time.Now().UnixMilli()) {
+		t.Fatalf("session = %+v, %v", sess, err)
+	}
+	if c.Exp != sess.IdleEndMs/1000 || uint64(c.Exp)*1000 != *p.ExpiresMs {
+		t.Fatalf("exp %d, expires_ms %d; session idle end %d", c.Exp, *p.ExpiresMs, sess.IdleEndMs)
+	}
+	if d := time.Until(time.Unix(c.Exp, 0)); d < 24*time.Hour-time.Minute || d > 24*time.Hour {
+		t.Fatalf("credential life %v, want the idle time of 24h", d)
+	}
+
+	who, err := e.client(*p.Credential).WhoAmI(ctx, api.WhoAmIRequest{})
+	if err != nil || who.Subject != alice || who.Audience != server.Audience || len(who.Scope) != 0 ||
+		str(who.Name) != "Alice" || who.ExpiresMs != uint64(c.Exp)*1000 {
+		t.Fatalf("who-am-i = %+v, %v", who, err)
+	}
+
+	// The log has the sign-in and the issued token, and no secret.
+	logs := e.logs.String()
+	if !strings.Contains(logs, `"msg":"sign-in","sub":"`+alice+`","client":"app","sid":"`+c.Sid+`"`) {
+		t.Fatalf("no sign-in log line: %s", logs)
+	}
+	if !strings.Contains(logs, `"msg":"token issued","sub":"`+alice+`","aud":"linkchain","jti":"`+c.Jti+`"`) ||
+		!strings.Contains(logs, `"alg":"ML-DSA-44","kid":"`+e.keys.Signing.KID()+`"`) {
+		t.Fatalf("no token log line: %s", logs)
+	}
+	u, _ := url.Parse(cb)
+	for name, secret := range map[string]string{"credential": *p.Credential, "code": code, "login_id": r.LoginId,
+		"start token": startToken(r.Url), "lk_state": u.Query().Get("lk_state")} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("the log has the %s", name)
+		}
+	}
+
+	t.Run("replayed callback", func(t *testing.T) {
+		resp, page := b.do("GET", cb, nil)
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(page, "unknown or was already used") {
+			t.Fatalf("replay %d: %s", resp.StatusCode, page)
+		}
+	})
+	t.Run("start link works once", func(t *testing.T) {
+		if resp, page := b.do("GET", r.Url, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+			t.Fatalf("reused start link %d: %s", resp.StatusCode, page)
+		}
+		resp, page := b.do("POST", public+"/login/start", url.Values{"t": {startToken(r.Url)}}, "Origin", public)
+		if resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+			t.Fatalf("reused start post %d: %s", resp.StatusCode, page)
+		}
+	})
+}
+
+// Only hashes of login_id, the start token, lk_state, the cookie, and the
+// code are in the database (section 8.1).
+func TestOnlyHashesStored(t *testing.T) {
+	e := setup(t)
+	r := e.begin("alice@example.local")
+	b := e.browser()
+	idp := b.start(r.Url, "")
+	hu, _ := url.Parse(e.hs.URL)
+	var cookie string
+	for _, c := range b.hc.Jar.Cookies(&url.URL{Scheme: "https", Host: hu.Host, Path: "/login/callback"}) {
+		cookie = c.Value
+	}
+	cb, err := e.d.Authorize(idp, aliceID, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, page := b.do("GET", cb, nil)
+	code := pageCodeRE.FindString(page)
+	u, _ := url.Parse(cb)
+	state := u.Query().Get("lk_state")
+	l, err := e.db.LoginByID(context.Background(), store.Hash(r.LoginId))
+	if err != nil || cookie == "" || code == "" {
+		t.Fatalf("login %+v, %v; cookie %q, code %q", l, err, cookie, code)
+	}
+	if l.StartHash != store.Hash(startToken(r.Url)) || l.StateHash != store.Hash(state) ||
+		l.CookieHash != store.Hash(cookie) || l.CodeHash != store.Hash(code) {
+		t.Fatalf("login = %+v: not the hashes of the secrets", l)
+	}
+	row := fmt.Sprintf("%+v", l)
+	for name, secret := range map[string]string{"login_id": r.LoginId, "start token": startToken(r.Url),
+		"lk_state": state, "cookie": cookie, "code": code} {
+		if strings.Contains(row, secret) {
+			t.Errorf("the %s is in the login", name)
+		}
+	}
+}
+
+func TestCallbackFailures(t *testing.T) {
+	e := setup(t)
+
+	t.Run("wrong state", func(t *testing.T) {
+		resp, page := e.browser().do("GET", public+"/login/callback?lk_state=nope&encrypted_token=x", nil)
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(page, "unknown or was already used") {
+			t.Fatalf("status %d: %s", resp.StatusCode, page)
+		}
+	})
+	t.Run("other browser", func(t *testing.T) {
+		r := e.begin("bob@example.local")
+		cb, err := e.d.Authorize(e.browser().start(r.Url, ""), bobID, "bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, page := e.browser().do("GET", cb, nil)
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "This browser did not start this sign in") {
+			t.Fatalf("status %d: %s", resp.StatusCode, page)
+		}
+		if p := e.poll(r.LoginId, 0); p.Status != "failed" || p.Credential != nil {
+			t.Fatalf("poll = %+v", p)
+		}
+	})
+	t.Run("expired", func(t *testing.T) {
+		r := e.begin("carol@example.local")
+		b := e.browser()
+		idp := b.start(r.Url, "")
+		e.offset.Store((11 * time.Minute).Milliseconds())
+		defer e.offset.Store(0)
+		if p := e.poll(r.LoginId, 0); p.Status != "failed" {
+			t.Fatalf("poll = %+v", p)
+		}
+		cb, _ := e.d.Authorize(idp, bobID, "carol")
+		if resp, page := b.do("GET", cb, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "expired") {
+			t.Fatalf("status %d: %s", resp.StatusCode, page)
+		}
+	})
+	t.Run("expired start link", func(t *testing.T) {
+		r := e.begin("dan@example.local")
+		e.offset.Store((11 * time.Minute).Milliseconds())
+		defer e.offset.Store(0)
+		if resp, page := e.browser().do("GET", r.Url, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+			t.Fatalf("status %d: %s", resp.StatusCode, page)
+		}
+		resp, page := e.browser().do("POST", public+"/login/start", url.Values{"t": {startToken(r.Url)}}, "Origin", public)
+		if resp.StatusCode != http.StatusGone || !strings.Contains(page, "was used or expired") {
+			t.Fatalf("post status %d: %s", resp.StatusCode, page)
+		}
+	})
+	t.Run("cross-site start post", func(t *testing.T) {
+		r := e.begin("erin@example.local")
+		tok := startToken(r.Url)
+		b := e.browser()
+		for _, h := range [][]string{{}, {"Origin", "https://evil.example"}, {"Origin", public, "Sec-Fetch-Site", "cross-site"}} {
+			resp, page := b.do("POST", public+"/login/start", url.Values{"t": {tok}}, h...)
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "did not come from the linkchain sign-in page") {
+				t.Fatalf("headers %q: status %d", h, resp.StatusCode)
+			}
+		}
+		// The refused posts did not use the link.
+		if idp := b.start(r.Url, ""); idp == "" {
+			t.Fatal("no IDP redirect")
+		}
+	})
+	t.Run("invalid user id", func(t *testing.T) {
+		r := e.begin("frank@example.local")
+		_, resp, page := e.login(e.browser(), r, "frank smith", "frank")
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "user ID is not valid") || e.poll(r.LoginId, 0).Status != "failed" {
+			t.Fatalf("status %d: %s", resp.StatusCode, page)
+		}
+	})
+	t.Run("rejected assertion", func(t *testing.T) {
+		r := e.begin("gina@example.local")
+		e.d.Unverified = true
+		defer func() { e.d.Unverified = false }()
+		_, resp, page := e.login(e.browser(), r, aliceID, "gina")
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "assertion-unverified") {
+			t.Fatalf("status %d: %s", resp.StatusCode, page)
+		}
+	})
+}
+
+// The callback verifies the assertion with the identity domain and the
+// nonce that the start of this browser selected and stored.
+func TestCallbackUsesStoredDomainAndNonce(t *testing.T) {
+	e := setup(t)
+
+	t.Run("second allowed domain", func(t *testing.T) {
+		r := e.begin("bob@" + other)
+		b := e.browser()
+		idp := b.start(r.Url, "")
+		if u, _ := url.Parse(idp); u.Host != other {
+			t.Fatalf("IDP URL %s: not at %s", idp, other)
+		}
+		cb, err := e.d.AuthorizeFor(idp, other, bobID, "Bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, page := b.do("GET", cb, nil)
+		code := pageCodeRE.FindString(page)
+		if resp.StatusCode != 200 || code == "" {
+			t.Fatalf("callback %d: %s", resp.StatusCode, page)
+		}
+		p := e.pollCode(r.LoginId, 0, code)
+		bob := "user:" + bobID + "@" + other
+		if p.Status != "complete" || str(p.Subject) != bob || e.verifyCredential(*p.Credential).Sub != bob {
+			t.Fatalf("poll = %+v", p)
+		}
+	})
+	for name, tc := range map[string]struct {
+		run  func(b *browser, idp string) (string, error)
+		want string
+	}{
+		// The IDP asserts another allowed domain than the start selected.
+		"other domain asserted": {func(_ *browser, idp string) (string, error) {
+			return e.d.AuthorizeFor(idp, other, bobID, "Bob")
+		}, "assertion-unverified"},
+		"domain changed after verification": {func(_ *browser, idp string) (string, error) {
+			e.d.Tamper = func(a *lk.IdentityAssertion) { a.Domain = other }
+			return e.d.Authorize(idp, aliceID, "Alice")
+		}, "domain-mismatch"},
+		"nonce": {func(_ *browser, idp string) (string, error) {
+			e.d.Tamper = func(a *lk.IdentityAssertion) { a.Nonce = "another-nonce" }
+			return e.d.Authorize(idp, aliceID, "Alice")
+		}, "nonce-mismatch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() { e.d.Tamper = nil }()
+			r := e.begin("alice@example.local")
+			b := e.browser()
+			cb, err := tc.run(b, b.start(r.Url, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, page := b.do("GET", cb, nil)
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, tc.want) {
+				t.Fatalf("callback %d: %s", resp.StatusCode, page)
+			}
+			if p := e.poll(r.LoginId, 0); p.Status != "failed" || p.Credential != nil {
+				t.Fatalf("poll = %+v", p)
+			}
+		})
+	}
+}
+
+func TestAdmission(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	c := e.client("")
+	hint := func(s string) *string { return &s }
+	_, err := c.BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: hint("eve@evil.example")})
+	wantErr(t, "disallowed domain", err, 403, "subject_not_permitted: identity domain evil.example is not allowed for app")
+	_, err = c.BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: hint("not an identity")})
+	wantErr(t, "bad identity", err, 400, "identity_hint: identity must be username@domain or domain")
+	_, err = c.BeginLogin(ctx, api.BeginLoginRequest{Client: "nothing", IdentityHint: hint("alice@example.local")})
+	wantErr(t, "unknown client", err, 404, `unknown_audience: client "nothing" is not an audience`)
+
+	// The domain policy is checked again on the verified identity.
+	r := e.begin("alice@example.local")
+	b := e.browser()
+	idp := b.start(r.Url, "")
+	if _, err := e.db.PutAudience(ctx, store.Audience{Name: client, Alg: token.MLDSA44, MaxTTLMs: 3600000,
+		AllowedDomains: []string{other}, CreatedBy: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	cb, _ := e.d.Authorize(idp, aliceID, "alice")
+	resp, page := b.do("GET", cb, nil)
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "People of example.local cannot sign in to app") {
+		t.Fatalf("callback %d: %s", resp.StatusCode, page)
+	}
+	if p := e.poll(r.LoginId, 0); p.Status != "failed" {
+		t.Fatalf("poll = %+v", p)
+	}
+	_, err = c.PollLogin(ctx, api.PollLoginRequest{LoginId: "lgn_unknown"})
+	wantErr(t, "unknown login", err, 404, "unknown login")
+}
+
+// A begin-login request with only the required field: the encoder leaves
+// out identity_hint and return_url, and the person gives the identity on
+// the start page.
+func TestMinimalBeginLogin(t *testing.T) {
+	e := setup(t)
+	req := api.BeginLoginRequest{Client: client}
+	enc, err := api.EncodeBeginLoginRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := api.DecodeBeginLoginRequest(enc)
+	if err != nil || dec.Client != client || dec.IdentityHint != nil || dec.ReturnUrl != nil {
+		t.Fatalf("decoded = %+v, %v", dec, err)
+	}
+	r, err := e.client("").BeginLogin(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := e.browser()
+	_, page := b.do("GET", r.Url, nil)
+	if !strings.Contains(page, `name="identity"`) {
+		t.Fatalf("no identity field: %s", page)
+	}
+	tok := startToken(r.Url)
+	// A bad identity and a domain that is not allowed keep the link.
+	for identity, want := range map[string]string{"not an identity": "Give your identity", "eve@evil.example": "People of evil.example cannot sign in to app"} {
+		resp, page := b.do("POST", public+"/login/start", url.Values{"t": {tok}, "identity": {identity}}, "Origin", public)
+		if resp.StatusCode/100 != 4 || !strings.Contains(page, want) || !strings.Contains(page, "Continue") {
+			t.Fatalf("identity %q: %d %s", identity, resp.StatusCode, page)
+		}
+	}
+	idp := b.start(r.Url, "Alice@Example.Local")
+	if u, _ := url.Parse(idp); u.Query().Get("username") != "Alice" {
+		t.Fatalf("IDP URL %s: no username hint", idp)
+	}
+	cb, _ := e.d.Authorize(idp, aliceID, "Alice")
+	_, page = b.do("GET", cb, nil)
+	if p := e.pollCode(r.LoginId, 0, pageCodeRE.FindString(page)); p.Status != "complete" || p.Credential == nil {
+		t.Fatalf("poll = %+v", p)
+	}
+}
+
+// The identity hint of begin-login wins over an identity in the form.
+func TestHintWinsOverForm(t *testing.T) {
+	e := setup(t)
+	r := e.begin("alice@example.local")
+	idp := e.browser().start(r.Url, "mallory@"+other)
+	u, _ := url.Parse(idp)
+	if u.Host != "idp.example.local" || u.Query().Get("username") != "alice" {
+		t.Fatalf("IDP URL %s", idp)
+	}
+}
+
+func TestReturnURLSameTab(t *testing.T) {
+	// Each refused begin-login comes from its own client IP, so the rate
+	// limit does not refuse them first.
+	e := setupWith(t, options{trusted: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}})
+	ctx := context.Background()
+	hint := "alice@example.local"
+	for i, bad := range []string{"https://evil.example/", "http://app.example.local/", appSite + ".evil.example/",
+		"https://evil.example/" + appSite, appSite + "/#x", "https://user@app.example.local/", public + "/",
+		"http://127.0.0.1:8123/done", "javascript:alert(1)", "data:text/html,x", "org.example.other:/done",
+		"org.example.app://host/done", "org.example.app:done", appSite + "/" + strings.Repeat("a", 600)} {
+		_, err := e.forwardedClient(fmt.Sprintf("203.0.113.%d", i)).BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: &hint, ReturnUrl: &bad})
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != 400 || !strings.HasPrefix(re.Message, "return_url: ") {
+			t.Errorf("return_url %s: err = %v", bad, err)
+		}
+	}
+	// A return_url of the redirect_uris of another audience is refused.
+	if _, err := e.db.PutAudience(ctx, store.Audience{Name: "other-app", Alg: token.MLDSA44, MaxTTLMs: 3600000,
+		RedirectURIs: []string{"https://other-app.example.local"}, CreatedBy: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	otherBack := "https://other-app.example.local/done"
+	_, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: &hint, ReturnUrl: &otherBack})
+	wantErr(t, "return_url of another audience", err, 400, "return_url: its origin or scheme is not in the redirect_uris of the client")
+
+	back := "https://APP.example.local/?signed-in"
+	r, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: &hint, ReturnUrl: &back})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, resp, page := e.login(e.browser(), r, aliceID, "Alice")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("callback %d %q: %s", resp.StatusCode, resp.Header.Get("Location"), page)
+	}
+	code := redirectCode(t, resp.Header.Get("Location"), back)
+	if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || p.Credential == nil {
+		t.Fatalf("poll = %+v", p)
+	}
+}
+
+func TestReturnURLAppScheme(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	hint := "alice@example.local"
+	back := "org.example.app:/done"
+	r, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: &hint, ReturnUrl: &back})
+	if err != nil {
+		t.Fatalf("%s: %v", back, err)
+	}
+	_, resp, page := e.login(e.browser(), r, aliceID, "Alice")
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("callback %d %q: %s", resp.StatusCode, resp.Header.Get("Location"), page)
+	}
+	code := redirectCode(t, resp.Header.Get("Location"), back)
+	if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || p.Credential == nil {
+		t.Fatalf("poll = %+v", p)
+	}
+}
+
+// The person who signs in gets the code, not the program that started the
+// login. Without the code, a sign-in link sent to another person is useless.
+func TestWrongCodeFailsLogin(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	r := e.begin("alice@example.local")
+	_, _, page := e.login(e.browser(), r, aliceID, "Alice")
+	code := pageCodeRE.FindString(page)
+	if p := e.poll(r.LoginId, 0); p.Status != "needs_code" || p.Credential != nil {
+		t.Fatalf("poll without code = %+v", p)
+	}
+	if p := e.pollCode(r.LoginId, 0, "lcd_"+strings.Repeat("A", 43)); p.Status != "failed" || p.Credential != nil {
+		t.Fatalf("wrong code = %+v", p)
+	}
+	if p := e.pollCode(r.LoginId, 0, code); p.Status != "failed" || p.Credential != nil {
+		t.Fatalf("right code after a wrong one = %+v", p)
+	}
+	// The session of the failed sign-in ended.
+	l, err := e.db.LoginByID(ctx, store.Hash(r.LoginId))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess, err := e.db.GetSession(ctx, l.SID); err != nil || sess.EndedMs == nil {
+		t.Fatalf("session = %+v, %v; want ended", sess, err)
+	}
+}
+
+// begin-login: at most 10 each minute and 100 each hour for each client IP
+// (section 8.4).
+func TestRateLimit(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	begin := func() error {
+		_, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client})
+		return err
+	}
+	at := func(d time.Duration) { e.offset.Store(d.Milliseconds()) }
+	for minute := range 10 {
+		at(time.Duration(minute) * 61 * time.Second)
+		for i := range 10 {
+			if err := begin(); err != nil {
+				t.Fatalf("minute %d, start %d: %v", minute, i, err)
+			}
+		}
+		if minute == 0 {
+			wantErr(t, "11th start in one minute", begin(), 429, "rate_limited: too many sign-ins")
+		}
+	}
+	// 100 starts in the last hour: a new minute does not help.
+	at(10 * 61 * time.Second)
+	wantErr(t, "101st start in one hour", begin(), 429, "rate_limited: too many sign-ins")
+	// One hour after the first minute, its 10 starts no longer count.
+	at(time.Hour + time.Second)
+	if err := begin(); err != nil {
+		t.Fatalf("after one hour: %v", err)
+	}
+	if !strings.Contains(e.logs.String(), `"msg":"begin-login refused","code":"rate_limited","ip":"127.0.0.1"`) {
+		t.Fatalf("no log line of the refusal: %s", e.logs.String())
+	}
+}
+
+// X-Forwarded-For counts only from a trusted proxy, read from the right.
+func TestRateLimitClientIP(t *testing.T) {
+	ctx := context.Background()
+	fill := func(t *testing.T, c *api.TokenClient) {
+		t.Helper()
+		for i := range 10 {
+			if _, err := c.BeginLogin(ctx, api.BeginLoginRequest{Client: client}); err != nil {
+				t.Fatalf("start %d: %v", i, err)
+			}
+		}
+		_, err := c.BeginLogin(ctx, api.BeginLoginRequest{Client: client})
+		wantErr(t, "11th start", err, 429, "rate_limited")
+	}
+	t.Run("trusted proxy", func(t *testing.T) {
+		e := setupWith(t, options{trusted: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")}})
+		fill(t, e.forwardedClient("203.0.113.5"))
+		// A client cannot add addresses on the left to get a new count.
+		_, err := e.forwardedClient("198.51.100.1, 203.0.113.5").BeginLogin(ctx, api.BeginLoginRequest{Client: client})
+		wantErr(t, "spoofed left address", err, 429, "rate_limited")
+		// A trusted proxy on the right is skipped.
+		_, err = e.forwardedClient("203.0.113.5, 127.0.0.2").BeginLogin(ctx, api.BeginLoginRequest{Client: client})
+		wantErr(t, "behind two proxies", err, 429, "rate_limited")
+		// Another client has its own count.
+		if _, err := e.forwardedClient("203.0.113.6").BeginLogin(ctx, api.BeginLoginRequest{Client: client}); err != nil {
+			t.Fatalf("other client: %v", err)
+		}
+	})
+	t.Run("untrusted peer", func(t *testing.T) {
+		e := setup(t)
+		fill(t, e.forwardedClient("203.0.113.5"))
+		_, err := e.forwardedClient("203.0.113.6").BeginLogin(ctx, api.BeginLoginRequest{Client: client})
+		wantErr(t, "X-Forwarded-For of an untrusted peer", err, 429, "rate_limited")
+	})
+}
+
+// A request body over 64 KB is refused before decoding (section 8.4).
+func TestBodyLimit(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	_, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: strings.Repeat("a", 65<<10)})
+	wantErr(t, "body over 64 KB", err, 413, "request body larger than 65536 bytes")
+	// A body under the limit is decoded: its client is not an audience.
+	_, err = e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: strings.Repeat("a", 60<<10)})
+	wantErr(t, "body under 64 KB", err, 404, "unknown_audience")
+	// A chunked body (no length) over the limit is refused too.
+	req, _ := http.NewRequest("POST", e.hs.URL+"/rpc/TokenService/begin-login", io.MultiReader(strings.NewReader(strings.Repeat("a", 65<<10))))
+	req.ContentLength = -1
+	resp, err := e.hs.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 400 || !strings.Contains(string(body), "too large") {
+		t.Fatalf("chunked body over 64 KB: %d %s", resp.StatusCode, body)
+	}
+}
+
+// end-session ends the session of a person's credential; after it,
+// who-am-i with that credential fails because the session ended.
+func TestEndSession(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	p := e.signIn()
+	cred := e.client(*p.Credential)
+	if _, err := cred.WhoAmI(ctx, api.WhoAmIRequest{}); err != nil {
+		t.Fatalf("who-am-i before end-session: %v", err)
+	}
+	if _, err := cred.EndSession(ctx, api.EndSessionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := cred.WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "who-am-i after end-session", err, 401, "session_ended: the session of the credential has ended")
+	_, err = cred.EndSession(ctx, api.EndSessionRequest{})
+	wantErr(t, "second end-session", err, 401, "session_ended")
+	if !strings.Contains(e.logs.String(), `"msg":"session ended","sub":"user:`+aliceID+`@example.local"`) {
+		t.Fatalf("no log line of the end: %s", e.logs.String())
+	}
+
+	// Another session of the same person stays active.
+	q := e.signIn()
+	if _, err := e.client(*q.Credential).WhoAmI(ctx, api.WhoAmIRequest{}); err != nil {
+		t.Fatalf("who-am-i of a new session: %v", err)
+	}
+	// Only a person's credential can end a session.
+	svc := e.keys.Token(t, public, "service:worker", client)
+	_, err = e.client(svc).EndSession(ctx, api.EndSessionRequest{})
+	wantErr(t, "end-session with an audience token", err, 403, "only a person's credential can end its session")
+	_, err = e.client("").EndSession(ctx, api.EndSessionRequest{})
+	wantErr(t, "anonymous end-session", err, 401, "bearer token required")
+}
+
+// The exp of a credential is the session end: the idle end, and never past
+// the max end (section 4.5).
+func TestCredentialExpNeverPastMax(t *testing.T) {
+	e := setupWith(t, options{idle: 48 * time.Hour, max: time.Hour})
+	ctx := context.Background()
+	p := e.signIn()
+	c := e.verifyCredential(*p.Credential)
+	sess, err := e.db.GetSession(ctx, c.Sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.MaxEndMs-sess.StartedMs != time.Hour.Milliseconds() || sess.IdleEndMs != sess.MaxEndMs {
+		t.Fatalf("session = %+v: the idle end must stop at the max end", sess)
+	}
+	if c.Exp*1000 > sess.MaxEndMs || c.Exp != sess.MaxEndMs/1000 || *p.ExpiresMs != uint64(c.Exp)*1000 {
+		t.Fatalf("exp %d, expires_ms %d: past the max end %d", c.Exp, *p.ExpiresMs, sess.MaxEndMs)
+	}
+	who, err := e.client(*p.Credential).WhoAmI(ctx, api.WhoAmIRequest{})
+	if err != nil || int64(who.ExpiresMs) > sess.MaxEndMs {
+		t.Fatalf("who-am-i = %+v, %v", who, err)
+	}
+	// After the max end, the session is over: within the 60-second leeway
+	// of the token, who-am-i still fails.
+	e.offset.Store(sess.MaxEndMs - time.Now().UnixMilli() + 1000)
+	_, err = e.client(*p.Credential).WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "who-am-i after the max end", err, 401, "session_ended")
+}
+
+// who-am-i takes any token of linkchain and verifies it for its audience.
+func TestWhoAmI(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	tok := e.keys.Token(t, public, "service:worker", client, "x:read", "y:write")
+	who, err := e.client(tok).WhoAmI(ctx, api.WhoAmIRequest{})
+	if err != nil || who.Subject != "service:worker" || who.Audience != client || strings.Join(who.Scope, " ") != "x:read y:write" || who.Name != nil {
+		t.Fatalf("who-am-i = %+v, %v", who, err)
+	}
+	_, err = e.client(e.keys.Token(t, public, "service:worker", "nothing")).WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "unknown audience", err, 401, `credential_invalid: unknown audience "nothing"`)
+	_, err = e.client(e.keys.Token(t, "https://other.example.local", "service:worker", client)).WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "other issuer", err, 401, "credential_invalid: token: wrong issuer")
+	other := testenv.NewKeys(t)
+	_, err = e.client(other.Token(t, public, "service:worker", client)).WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "unknown key", err, 401, "credential_invalid: token: unknown kid")
+	// A person's credential needs its session.
+	_, err = e.client(e.keys.Token(t, public, "user:"+aliceID+"@example.local", server.Audience)).WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "credential with no sid", err, 401, "credential_invalid: a person's credential has no sid")
+	_, err = e.client("").WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "anonymous who-am-i", err, 401, "bearer token required")
+}
+
+// CORS headers go only to the origins in the redirect_uris of the
+// audiences (section 8.2).
+func TestCORS(t *testing.T) {
+	e := setup(t)
+	b := e.browser()
+	resp, _ := b.do("OPTIONS", public+"/rpc/TokenService/begin-login", nil, "Origin", appSite,
+		"Access-Control-Request-Method", "POST", "Access-Control-Request-Headers", "content-type")
+	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("Access-Control-Allow-Origin") != appSite ||
+		resp.Header.Get("Access-Control-Allow-Methods") != "POST" || !strings.Contains(resp.Header.Get("Access-Control-Allow-Headers"), "Authorization") {
+		t.Fatalf("preflight of %s: %d %v", appSite, resp.StatusCode, resp.Header)
+	}
+	resp, _ = b.do("OPTIONS", public+"/rpc/TokenService/begin-login", nil, "Origin", "https://evil.example",
+		"Access-Control-Request-Method", "POST")
+	if resp.StatusCode != http.StatusForbidden || resp.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("preflight of another origin: %d %v", resp.StatusCode, resp.Header)
+	}
+	for origin, want := range map[string]string{appSite: appSite, "https://evil.example": "", public: ""} {
+		c := rpc.NewClient(e.hs.URL, nil)
+		c.HTTP = &http.Client{Transport: originTransport{e.hs.Client().Transport, origin, &resp}}
+		if _, err := api.NewTokenClient(c).BeginLogin(context.Background(), api.BeginLoginRequest{Client: client}); err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.Header.Get("Access-Control-Allow-Origin"); got != want {
+			t.Errorf("origin %s: Access-Control-Allow-Origin %q, want %q", origin, got, want)
+		}
+	}
+}
+
+// originTransport sets Origin and keeps the last response.
+type originTransport struct {
+	base   http.RoundTripper
+	origin string
+	last   **http.Response
+}
+
+func (o originTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Origin", o.origin)
+	resp, err := o.base.RoundTrip(r)
+	*o.last = resp
+	return resp, err
+}

@@ -338,6 +338,64 @@ func TestTakeCredentialOnce(t *testing.T) {
 	}
 }
 
+// The LinkKeys state of the start and the session of the sign-in are kept
+// with the login, and come back by each hash.
+func TestLoginFlowState(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	l := newLogin()
+	l.Identity = "alice@example.local"
+	if err := db.CreateLogin(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.LoginByID(ctx, l.LoginHash)
+	if err != nil || !reflect.DeepEqual(got, l) {
+		t.Fatalf("by id = %+v, %v; want %+v", got, err, l)
+	}
+	start := LoginChange{CookieHash: Hash("cookie"), StateHash: Hash("lk-state"), Domain: "example.local",
+		Nonce: "the-nonce", APIBase: "https://idp.example.local/lk"}
+	if _, err := db.MarkLogin(ctx, l.LoginHash, LoginPending, LoginStarted, start); err != nil {
+		t.Fatal(err)
+	}
+	got, err = db.LoginByState(ctx, Hash("lk-state"))
+	if err != nil || got.Domain != start.Domain || got.Nonce != start.Nonce || got.APIBase != start.APIBase ||
+		got.Identity != l.Identity || got.SID != "" {
+		t.Fatalf("by state = %+v, %v", got, err)
+	}
+	got, err = db.MarkLogin(ctx, l.LoginHash, LoginStarted, LoginCompleting, LoginChange{SID: "ses_1"})
+	if err != nil || got.SID != "ses_1" || got.Nonce != start.Nonce {
+		t.Fatalf("mark completing = %+v, %v", got, err)
+	}
+}
+
+// A login that fails after it got its credential keeps no credential.
+func TestFailedLoginDropsCredential(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	l := newLogin()
+	l.Status = LoginComplete
+	if err := db.CreateLogin(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MarkLogin(ctx, l.LoginHash, LoginComplete, LoginComplete,
+		LoginChange{Credential: "cred", CodeHash: Hash("code")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MarkLogin(ctx, l.LoginHash, LoginComplete, LoginFailed, LoginChange{}); err != nil {
+		t.Fatal(err)
+	}
+	var stored *string
+	if err := db.pool.QueryRow(ctx, "SELECT credential FROM logins WHERE login_hash = $1", l.LoginHash).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != nil {
+		t.Fatalf("a failed login keeps its credential: %q", *stored)
+	}
+	if c, err := db.TakeCredential(ctx, l.LoginHash, Hash("code")); !errors.Is(err, ErrNotFound) || c != "" {
+		t.Fatalf("take after fail = %q, %v; want nothing", c, err)
+	}
+}
+
 // Two takes at the same time: exactly one gets the credential.
 func TestTakeCredentialConcurrent(t *testing.T) {
 	db := testDB(t)

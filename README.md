@@ -18,8 +18,9 @@ tools/check.sh
 
 The script does these checks:
 
-0. It chooses the database of the database tests (package
-   `internal/store`). They use `LINKCHAIN_TEST_DATABASE_URL` and skip
+0. It chooses the database of the database tests (packages
+   `internal/store`, `internal/server`, and `cmd/linkchain`). They use
+   `LINKCHAIN_TEST_DATABASE_URL` and skip
    without it. When the variable is not set and `TEST_DB=1` is set, or
    `initdb` and `pg_ctl` (PostgreSQL 18) are on `PATH`, the script runs
    all checks inside `tools/test-db.sh`. That script starts a throwaway
