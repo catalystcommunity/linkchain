@@ -26,8 +26,9 @@ func Hash(secret string) string {
 	return hex.EncodeToString(s[:])
 }
 
-// Login is a pending sign-in. An empty hash or subject is not set yet. The
-// credential is not part of it: only TakeCredential gives it, one time.
+// Login is a pending sign-in. An empty hash, subject, or LinkKeys field is
+// not set yet. The credential is not part of it: only TakeCredential gives
+// it, one time.
 type Login struct {
 	LoginHash  string
 	StartHash  string
@@ -40,6 +41,17 @@ type Login struct {
 	Subject    string
 	CreatedMs  int64
 	ExpiresMs  int64
+	// Identity is the identity hint of begin-login; empty when the browser
+	// gives the identity at the start.
+	Identity string
+	// The LinkKeys request of the start: the identity domain that it
+	// selected, its nonce, and the IDP browser base. The callback verifies
+	// the assertion with them. The callback URL of the request is not
+	// kept: it has lk_state.
+	Domain  string
+	Nonce   string
+	APIBase string
+	SID     string // the session of the sign-in
 }
 
 // LoginChange gives the fields that MarkLogin sets. An empty field does not
@@ -50,26 +62,35 @@ type LoginChange struct {
 	CodeHash   string
 	Subject    string
 	Credential string
+	Domain     string
+	Nonce      string
+	APIBase    string
+	SID        string
 }
 
 const loginCols = `login_hash, start_hash, COALESCE(state_hash, ''), COALESCE(cookie_hash, ''),
-  COALESCE(code_hash, ''), client, return_url, status, COALESCE(subject, ''), created_ms, expires_ms`
+  COALESCE(code_hash, ''), client, return_url, status, COALESCE(subject, ''), created_ms, expires_ms,
+  identity, COALESCE(domain, ''), COALESCE(nonce, ''), COALESCE(api_base, ''), COALESCE(sid, '')`
 
 func scanLogin(row pgx.Row) (Login, error) {
 	var l Login
 	err := row.Scan(&l.LoginHash, &l.StartHash, &l.StateHash, &l.CookieHash, &l.CodeHash,
-		&l.Client, &l.ReturnURL, &l.Status, &l.Subject, &l.CreatedMs, &l.ExpiresMs)
+		&l.Client, &l.ReturnURL, &l.Status, &l.Subject, &l.CreatedMs, &l.ExpiresMs,
+		&l.Identity, &l.Domain, &l.Nonce, &l.APIBase, &l.SID)
 	return l, notFound(err)
 }
 
-// CreateLogin inserts l. Its empty hashes and subject are stored as not
-// set. A hash that exists gives ErrConflict.
+// CreateLogin inserts l. Its empty hashes, subject, and LinkKeys fields are
+// stored as not set. A hash that exists gives ErrConflict.
 func (db *DB) CreateLogin(ctx context.Context, l Login) error {
 	_, err := db.pool.Exec(ctx, `INSERT INTO logins (login_hash, start_hash, state_hash, cookie_hash, code_hash,
-	  client, return_url, status, subject, created_ms, expires_ms)
-	  VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), $6, $7, $8, NULLIF($9, ''), $10, $11)`,
+	  client, return_url, status, subject, created_ms, expires_ms,
+	  identity, domain, nonce, api_base, sid)
+	  VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), $6, $7, $8, NULLIF($9, ''), $10, $11,
+	    $12, NULLIF($13, ''), NULLIF($14, ''), NULLIF($15, ''), NULLIF($16, ''))`,
 		l.LoginHash, l.StartHash, l.StateHash, l.CookieHash, l.CodeHash,
-		l.Client, l.ReturnURL, l.Status, l.Subject, l.CreatedMs, l.ExpiresMs)
+		l.Client, l.ReturnURL, l.Status, l.Subject, l.CreatedMs, l.ExpiresMs,
+		l.Identity, l.Domain, l.Nonce, l.APIBase, l.SID)
 	return conflict(err)
 }
 
@@ -100,16 +121,22 @@ func (db *DB) LoginByCookie(ctx context.Context, h string) (Login, error) {
 // MarkLogin moves the login loginHash from the status from to the status
 // to, and sets the non-empty fields of c. It succeeds one time for each
 // from: a login in another status gives ErrNotFound. A hash that another
-// login has gives ErrConflict. It gives the login after the change.
+// login has gives ErrConflict. A move to LoginFailed removes the
+// credential from the database. It gives the login after the change.
 func (db *DB) MarkLogin(ctx context.Context, loginHash, from, to string, c LoginChange) (Login, error) {
 	l, err := scanLogin(db.pool.QueryRow(ctx, `UPDATE logins SET status = $3,
 	  state_hash = COALESCE(NULLIF($4, ''), state_hash),
 	  cookie_hash = COALESCE(NULLIF($5, ''), cookie_hash),
 	  code_hash = COALESCE(NULLIF($6, ''), code_hash),
 	  subject = COALESCE(NULLIF($7, ''), subject),
-	  credential = COALESCE(NULLIF($8, ''), credential)
+	  credential = CASE WHEN $3 = '`+LoginFailed+`' THEN NULL ELSE COALESCE(NULLIF($8, ''), credential) END,
+	  domain = COALESCE(NULLIF($9, ''), domain),
+	  nonce = COALESCE(NULLIF($10, ''), nonce),
+	  api_base = COALESCE(NULLIF($11, ''), api_base),
+	  sid = COALESCE(NULLIF($12, ''), sid)
 	  WHERE login_hash = $1 AND status = $2
-	  RETURNING `+loginCols, loginHash, from, to, c.StateHash, c.CookieHash, c.CodeHash, c.Subject, c.Credential))
+	  RETURNING `+loginCols, loginHash, from, to, c.StateHash, c.CookieHash, c.CodeHash, c.Subject, c.Credential,
+		c.Domain, c.Nonce, c.APIBase, c.SID))
 	return l, conflict(err)
 }
 

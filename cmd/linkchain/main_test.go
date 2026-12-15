@@ -25,7 +25,7 @@ func startServer(t *testing.T, ctx context.Context) (string, <-chan error) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, l, quietLog()) }()
+	go func() { done <- serve(ctx, l, quietLog(), newHandler(nil)) }()
 	return "http://" + l.Addr().String(), done
 }
 
@@ -87,13 +87,9 @@ func TestRunUsesListenAddr(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer busy.Close()
-	getenv := func(k string) string {
-		if k == "LINKCHAIN_LISTEN" {
-			return busy.Addr().String()
-		}
-		return ""
-	}
-	err = run(context.Background(), getenv, quietLog())
+	env := testConfig(t)
+	env["LINKCHAIN_LISTEN"] = busy.Addr().String()
+	err = run(context.Background(), getenvOf(env), quietLog())
 	if err == nil || !strings.Contains(err.Error(), "address already in use") {
 		t.Fatalf("run on a busy address: %v, want \"address already in use\"", err)
 	}

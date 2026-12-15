@@ -1,0 +1,58 @@
+package server_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	lk "github.com/catalystcommunity/linkchain/internal/linkkeys"
+	"github.com/catalystcommunity/linkchain/internal/server"
+	"github.com/catalystcommunity/linkchain/internal/store"
+	"github.com/catalystcommunity/linkchain/internal/token"
+)
+
+func TestNewChecksConfig(t *testing.T) {
+	ml, err := token.GenerateKey(token.MLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed, err := token.GenerateKey(token.EdDSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := func() server.Config {
+		return server.Config{DB: &store.DB{}, LinkKeys: &lk.Client{RPDomain: "example.local"}, PublicURL: public,
+			Keys: []*token.Key{ml, ed}, SigningKIDs: map[string]string{token.MLDSA44: ml.KID(), "nats": ed.KID()},
+			SessionIdle: 24 * time.Hour, SessionMax: 720 * time.Hour}
+	}
+	if _, err := server.New(good()); err != nil {
+		t.Fatalf("good config: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		change func(*server.Config)
+		want   string
+	}{
+		"http public URL":      {func(c *server.Config) { c.PublicURL = "http://linkchain.example.local" }, "is not an https origin"},
+		"public URL with path": {func(c *server.Config) { c.PublicURL = public + "/auth" }, "is not an https origin"},
+		"public URL off the RP domain": {func(c *server.Config) { c.PublicURL = "https://linkchain.example.org" },
+			"is not on the RP domain example.local or a subdomain"},
+		"public URL on a lookalike domain": {func(c *server.Config) { c.PublicURL = "https://notexample.local" },
+			"is not on the RP domain example.local or a subdomain"},
+		"no ML-DSA kid":       {func(c *server.Config) { delete(c.SigningKIDs, token.MLDSA44) }, "no active ML-DSA-44 key in the signing kids"},
+		"unknown kid":         {func(c *server.Config) { c.SigningKIDs[token.MLDSA44] = "nope" }, `signing kid "nope" of ML-DSA-44 is not in the keys directory`},
+		"EdDSA key as ML-DSA": {func(c *server.Config) { c.SigningKIDs[token.MLDSA44] = ed.KID() }, "of ML-DSA-44 is a EdDSA key, want ML-DSA-44"},
+		"ML-DSA key of an EdDSA audience": {func(c *server.Config) { c.SigningKIDs["nats"] = ml.KID() },
+			"of nats is a ML-DSA-44 key, want EdDSA"},
+		"public key only": {func(c *server.Config) { c.Keys = []*token.Key{ml.Public(), ed} }, "the key has no private part"},
+		"no session idle": {func(c *server.Config) { c.SessionIdle = 0 }, "at least 1 second"},
+		"no database":     {func(c *server.Config) { c.DB = nil }, "a database and a LinkKeys client are required"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := good()
+			tc.change(&c)
+			if _, err := server.New(c); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

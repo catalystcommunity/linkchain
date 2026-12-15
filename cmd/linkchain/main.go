@@ -1,19 +1,33 @@
-// Command linkchain is the linkchain server. This is the skeleton: it serves
-// only GET /healthz. "linkchain keygen --alg ML-DSA-44|EdDSA --out FILE"
-// writes a new signing key file and prints its kid.
+// Command linkchain is the linkchain server. It serves GET /healthz and the
+// sign-in (docs/design.md section 8): the TokenService at /rpc/, and
+// /login/start and /login/callback. Its configuration is the LINKCHAIN_*
+// variables of section 13; secrets come from files.
+// "linkchain keygen --alg ML-DSA-44|EdDSA --out FILE" writes a new signing
+// key file and prints its kid.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"syscall"
+	"time"
 
+	"github.com/catalystcommunity/linkchain/internal/linkkeys"
 	"github.com/catalystcommunity/linkchain/internal/rpc"
+	"github.com/catalystcommunity/linkchain/internal/server"
+	"github.com/catalystcommunity/linkchain/internal/store"
+	"github.com/catalystcommunity/linkchain/internal/token"
 )
 
 const defaultListen = ":8080"
@@ -48,31 +62,213 @@ func listenAddr(getenv func(string) string) string {
 	return defaultListen
 }
 
+// config is the configuration of section 13.
+type config struct {
+	listen      string
+	databaseURL string
+	runtime     linkkeys.Runtime
+	// signin is the sign-in configuration with no database, LinkKeys
+	// client, or log yet.
+	signin server.Config
+}
+
+// loadConfig reads the LINKCHAIN_* variables and the files that they name.
+func loadConfig(getenv func(string) string) (config, error) {
+	c := config{listen: listenAddr(getenv)}
+	for _, v := range []string{"LINKCHAIN_PUBLIC_URL", "LINKCHAIN_DATABASE_URL", "LINKCHAIN_KEYS_DIR",
+		"LINKCHAIN_SIGNING_KIDS", "LINKCHAIN_LINKKEYS_RUNTIME"} {
+		if getenv(v) == "" {
+			return c, fmt.Errorf("%s is required", v)
+		}
+	}
+	c.signin.PublicURL = getenv("LINKCHAIN_PUBLIC_URL")
+	c.databaseURL = getenv("LINKCHAIN_DATABASE_URL")
+	if hasPassword(c.databaseURL) {
+		return c, errors.New("LINKCHAIN_DATABASE_URL has a password: secrets come from files, so put it in a passfile (PGPASSFILE)")
+	}
+	var err error
+	if c.signin.Keys, err = loadKeys(getenv("LINKCHAIN_KEYS_DIR")); err != nil {
+		return c, fmt.Errorf("LINKCHAIN_KEYS_DIR: %w", err)
+	}
+	if c.signin.SigningKIDs, err = parseSigningKIDs(getenv("LINKCHAIN_SIGNING_KIDS")); err != nil {
+		return c, fmt.Errorf("LINKCHAIN_SIGNING_KIDS: %w", err)
+	}
+	// LoadRuntime errors never have the API key.
+	if c.runtime, err = linkkeys.LoadRuntime(getenv("LINKCHAIN_LINKKEYS_RUNTIME")); err != nil {
+		return c, fmt.Errorf("LINKCHAIN_LINKKEYS_RUNTIME: %w", err)
+	}
+	if c.signin.SessionIdle, err = duration(getenv, "LINKCHAIN_SESSION_IDLE", 24*time.Hour); err != nil {
+		return c, err
+	}
+	if c.signin.SessionMax, err = duration(getenv, "LINKCHAIN_SESSION_MAX", 720*time.Hour); err != nil {
+		return c, err
+	}
+	if c.signin.TrustedProxies, err = parseProxies(getenv("LINKCHAIN_TRUSTED_PROXIES")); err != nil {
+		return c, fmt.Errorf("LINKCHAIN_TRUSTED_PROXIES: %w", err)
+	}
+	return c, nil
+}
+
+var dsnPassword = regexp.MustCompile(`(^|\s)password\s*=`)
+
+// hasPassword reports whether a PostgreSQL URL or key=value string has a
+// password.
+func hasPassword(dsn string) bool {
+	if u, err := url.Parse(dsn); err == nil && u.Scheme != "" {
+		_, set := u.User.Password()
+		return set || u.Query().Has("password")
+	}
+	return dsnPassword.MatchString(dsn)
+}
+
+// loadKeys reads each key file of dir (section 4.3). Names that start with
+// "." are not key files (a Kubernetes secret volume has "..data").
+func loadKeys(dir string) ([]*token.Key, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var keys []*token.Key
+	seen := map[string]bool{}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		if fi, err := os.Stat(path); err != nil || fi.IsDir() {
+			continue
+		}
+		k, err := token.LoadKeyFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if seen[k.KID()] {
+			return nil, fmt.Errorf("kid %s is in two files", k.KID())
+		}
+		seen[k.KID()] = true
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("no key files in %s", dir)
+	}
+	return keys, nil
+}
+
+// parseSigningKIDs reads "ML-DSA-44=<kid>,<audience>=<kid>,…": the active
+// key of ML-DSA-44, and of each EdDSA audience (section 4.3).
+func parseSigningKIDs(s string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, entry := range strings.Split(s, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		name, kid, ok := strings.Cut(entry, "=")
+		name, kid = strings.TrimSpace(name), strings.TrimSpace(kid)
+		if !ok || name == "" || kid == "" {
+			return nil, fmt.Errorf("entry %q is not NAME=KID", entry)
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("%s comes twice", name)
+		}
+		out[name] = kid
+	}
+	if out[token.MLDSA44] == "" {
+		return nil, fmt.Errorf("no %s=<kid> entry", token.MLDSA44)
+	}
+	return out, nil
+}
+
+// duration reads the duration variable name, with def when it is empty.
+func duration(getenv func(string) string, name string, def time.Duration) (time.Duration, error) {
+	v := getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < time.Second {
+		return 0, fmt.Errorf("%s: %q is not a duration of at least 1s", name, v)
+	}
+	return d, nil
+}
+
+// parseProxies reads a comma-separated list of addresses and CIDR prefixes.
+func parseProxies(s string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, entry := range strings.Split(s, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(entry); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		a, err := netip.ParseAddr(entry)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not an address or a CIDR prefix", entry)
+		}
+		a = a.Unmap()
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out, nil
+}
+
 func run(ctx context.Context, getenv func(string) string, log *slog.Logger) error {
-	l, err := net.Listen("tcp", listenAddr(getenv))
+	cfg, err := loadConfig(getenv)
 	if err != nil {
 		return err
 	}
-	return serve(ctx, l, log)
+	l, err := net.Listen("tcp", cfg.listen)
+	if err != nil {
+		return err
+	}
+	return runOn(ctx, l, cfg, log)
 }
 
-// serve serves the linkchain routes on l until ctx ends. Then it drains open
-// requests and returns.
-func serve(ctx context.Context, l net.Listener, log *slog.Logger) error {
+// runOn opens the database, and serves the routes of linkchain on l until
+// ctx ends.
+func runOn(ctx context.Context, l net.Listener, cfg config, log *slog.Logger) error {
+	db, err := store.Open(ctx, cfg.databaseURL)
+	if err != nil {
+		l.Close()
+		return fmt.Errorf("database: %w", err)
+	}
+	defer db.Close()
+	sc := cfg.signin
+	sc.DB = db
+	sc.LinkKeys = &linkkeys.Client{RP: linkkeys.NewRpClient(cfg.runtime.Transport()), RPDomain: cfg.runtime.RPDomain}
+	sc.Log = log
+	svc, err := server.New(sc)
+	if err != nil {
+		l.Close()
+		return err
+	}
+	return serve(ctx, l, log, newHandler(svc.Handler()))
+}
+
+// serve serves h on l until ctx ends. Then it drains open requests and
+// returns.
+func serve(ctx context.Context, l net.Listener, log *slog.Logger, h http.Handler) error {
 	log.Info("linkchain listening", "addr", l.Addr().String())
-	err := rpc.Serve(ctx, l, newHandler())
+	err := rpc.Serve(ctx, l, h)
 	if err == nil {
 		log.Info("linkchain stopped cleanly")
 	}
 	return err
 }
 
-// newHandler gives the HTTP routes of linkchain.
-func newHandler() http.Handler {
+// newHandler gives the HTTP routes of linkchain: /healthz, and the routes
+// of signin (/rpc/ and /login/) when it is not nil.
+func newHandler(signin http.Handler) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write([]byte("ok"))
 	})
+	if signin != nil {
+		m.Handle("/rpc/", signin)
+		m.Handle("/login/", signin)
+	}
 	return m
 }
