@@ -143,6 +143,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	resp, err := op(ctx, body)
+	if errors.Is(err, context.Canceled) && r.Context().Err() == context.Canceled {
+		// The client canceled the request (for example a long poll): this
+		// is not a fault of the server, and the client reads no reply.
+		if s.Log != nil {
+			s.Log.Info("rpc canceled by the client", "op", parts[0]+"/"+parts[1], "ms", time.Since(start).Milliseconds())
+		}
+		return
+	}
 	if s.Log != nil {
 		s.Log.Info("rpc", "op", parts[0]+"/"+parts[1], "ms", time.Since(start).Milliseconds(), "code", CodeOf(err), "err", errString(err))
 	}

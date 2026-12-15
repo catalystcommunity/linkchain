@@ -62,9 +62,12 @@ const Audience = "linkchain"
 
 // Limits and defaults of the sign-in.
 const (
-	LoginTTL       = 10 * time.Minute
-	DefaultPoll    = 25 * time.Second
-	MaxPollWait    = 30 * time.Second
+	LoginTTL = 10 * time.Minute
+	// A poll-login waits at most MaxPollWait (a larger wait_ms waits
+	// MaxPollWait, with no error): a proxy in front of linkchain cuts a
+	// request after its timeout, often 15 s.
+	DefaultPoll    = MaxPollWait
+	MaxPollWait    = 10 * time.Second
 	MaxBody        = 64 << 10 // section 8.4
 	maxReturnURL   = 512
 	startsInMinute = 10  // begin-login for each client IP (section 8.4)

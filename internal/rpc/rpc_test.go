@@ -1,11 +1,15 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // testPrincipal and testVerifier stand in for the token verifier of a later
@@ -176,5 +180,87 @@ func TestErrorMissingScopes(t *testing.T) {
 	_, err = c.Call(context.Background(), "EchoService", "plain", nil)
 	if !errors.As(err, &e) || e.Code != 403 || e.MissingScopes != nil {
 		t.Fatalf("plain: %#v", err)
+	}
+}
+
+// syncBuffer collects the log lines of a server.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// A client that cancels a long poll is not a server fault: the server logs
+// one INFO line "rpc canceled by the client" with the op, and no ERROR line.
+func TestClientCancelIsNotAnError(t *testing.T) {
+	logs := &syncBuffer{}
+	s := &Server{Anonymous: map[string]bool{"EchoService/wait": true}, Log: slog.New(slog.NewJSONHandler(logs, nil))}
+	started := make(chan struct{})
+	s.Register("EchoService", map[string]Op{
+		"wait": func(ctx context.Context, b []byte) ([]byte, error) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(10 * time.Second):
+				return nil, errors.New("the request context was not canceled")
+			}
+		},
+	})
+	srv := httptest.NewServer(Mux(s, nil))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-started; cancel() }()
+	if _, err := NewClient(srv.URL, nil).Call(ctx, "EchoService", "wait", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("call: %v, want context canceled", err)
+	}
+	// The handler ends after the client is gone.
+	const want = `"level":"INFO","msg":"rpc canceled by the client","op":"EchoService/wait"`
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(logs.String(), want); {
+		if time.Now().After(deadline) {
+			t.Fatalf("no line %s in the log:\n%s", want, logs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	srv.Close() // waits for the handler
+	log := logs.String()
+	if strings.Count(log, "\n") != 1 || strings.Contains(log, `"level":"ERROR"`) || strings.Contains(log, "rpc internal") {
+		t.Fatalf("want only the canceled line, got:\n%s", log)
+	}
+}
+
+// A context.Canceled that does not come from the request context (the
+// client is still there) stays an internal error.
+func TestOtherCancelIsAnError(t *testing.T) {
+	logs := &syncBuffer{}
+	s := &Server{Anonymous: map[string]bool{"EchoService/inner": true}, Log: slog.New(slog.NewJSONHandler(logs, nil))}
+	s.Register("EchoService", map[string]Op{
+		"inner": func(ctx context.Context, b []byte) ([]byte, error) {
+			inner, cancel := context.WithCancel(ctx)
+			cancel()
+			return nil, inner.Err()
+		},
+	})
+	srv := httptest.NewServer(Mux(s, nil))
+	defer srv.Close()
+	_, err := NewClient(srv.URL, nil).Call(context.Background(), "EchoService", "inner", nil)
+	if CodeOf(err) != 500 || !strings.Contains(err.Error(), "internal error") {
+		t.Fatalf("inner: %v, want 500 internal error", err)
+	}
+	log := logs.String()
+	if !strings.Contains(log, `"level":"ERROR","msg":"rpc internal","op":"EchoService/inner","err":"context canceled"`) ||
+		strings.Contains(log, "rpc canceled by the client") {
+		t.Fatalf("log:\n%s", log)
 	}
 }
