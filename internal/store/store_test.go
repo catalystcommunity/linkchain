@@ -529,6 +529,36 @@ func TestSetSubjectRolesKeepsGrants(t *testing.T) {
 	}
 }
 
+// GrantRole adds one row and keeps the other roles; a second grant of the
+// same role keeps the first row.
+func TestGrantRole(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	if _, err := db.SetSubjectRoles(ctx, alice, []string{"other"}, "first", 10); err != nil {
+		t.Fatal(err)
+	}
+	r, added, err := db.GrantRole(ctx, alice, "linkchain.admin", "bootstrap", 20)
+	if err != nil || !added || r != (RoleAssignment{Subject: alice, Role: "linkchain.admin", GrantedBy: "bootstrap", GrantedMs: 20}) {
+		t.Fatalf("grant = %+v, %v, %v", r, added, err)
+	}
+	r, added, err = db.GrantRole(ctx, alice, "linkchain.admin", "again", 30)
+	if err != nil || added || r != (RoleAssignment{Subject: alice, Role: "linkchain.admin", GrantedBy: "bootstrap", GrantedMs: 20}) {
+		t.Fatalf("second grant = %+v, %v, %v", r, added, err)
+	}
+	rs, err := db.RolesOfSubject(ctx, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := grants(rs, func(r RoleAssignment) string { return r.Role },
+		func(r RoleAssignment) (string, int64) { return r.GrantedBy, r.GrantedMs })
+	if want := map[string]string{"linkchain.admin": "bootstrap@20", "other": "first@10"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("roles = %v, want %v", got, want)
+	}
+	// The CHECK of the table refuses a bad name.
+	_, _, err = db.GrantRole(ctx, "user:alice", "linkchain.admin", "bootstrap", 40)
+	wantCode(t, err, "23514")
+}
+
 func TestSetRoleSubjectsKeepsGrants(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()

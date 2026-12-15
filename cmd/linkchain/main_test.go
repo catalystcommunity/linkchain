@@ -25,7 +25,7 @@ func startServer(t *testing.T, ctx context.Context) (string, <-chan error) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, l, quietLog(), newHandler(nil)) }()
+	go func() { done <- serve(ctx, l, quietLog(), newHandler(nil, nil)) }()
 	return "http://" + l.Addr().String(), done
 }
 

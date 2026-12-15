@@ -1,0 +1,133 @@
+# The Deployment of linkchain (docs/design.md sections 13 and 14).
+# One replica with strategy Recreate: the rate limits are in the process, so
+# two pods must never run at one time. Secrets come from mounted files of
+# Secrets (deploy/README.md), never from the environment. All names and
+# values here are examples (example.local and placeholders): replace them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: linkchain
+  namespace: linkchain
+  labels:
+    app.kubernetes.io/name: linkchain
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: linkchain
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: linkchain
+    spec:
+      # linkchain does not call the Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # The user nonroot of the distroless image, as numbers: runAsNonRoot
+        # can verify only a numeric user.
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The group of the secret files (defaultMode 0440 below).
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: linkchain
+          image: registry.example.local/linkchain:REPLACE-WITH-THE-VERSION
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: LINKCHAIN_LISTEN
+              value: ":8080"
+            - name: LINKCHAIN_PUBLIC_URL
+              value: https://linkchain.example.local
+            # No password here: the password is in the mounted passfile.
+            - name: LINKCHAIN_DATABASE_URL
+              value: postgres://linkchain@postgres.example.local:5432/linkchain?sslmode=require&passfile=/var/run/secrets/linkchain/database/pgpass
+            - name: LINKCHAIN_KEYS_DIR
+              value: /var/run/secrets/linkchain/keys
+            # The kid that "linkchain keygen" printed for the ML-DSA-44 key,
+            # and AUDIENCE=<kid> for the EdDSA key of each EdDSA audience.
+            - name: LINKCHAIN_SIGNING_KIDS
+              value: ML-DSA-44=REPLACE-WITH-THE-KID-OF-THE-ML-DSA-44-KEY
+            - name: LINKCHAIN_LINKKEYS_RUNTIME
+              value: /var/run/secrets/linkchain/linkkeys/runtime.json
+            - name: LINKCHAIN_SESSION_IDLE
+              value: 24h
+            - name: LINKCHAIN_SESSION_MAX
+              value: 720h
+            # The addresses or CIDR prefixes of the proxies in front of
+            # linkchain whose X-Forwarded-For counts, for example
+            # 10.0.0.0/8. Empty: none.
+            - name: LINKCHAIN_TRUSTED_PROXIES
+              value: ""
+            # Slice 2 only (section 12.3).
+            - name: LINKCHAIN_LEGACY_KEYS
+              value: ""
+          # Ready only when the database answers (a ping of at most 2 s)
+          # and the signing keys loaded.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # Alive while the process runs. A database outage makes the pod
+          # not ready, but does not restart it.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 2
+            failureThreshold: 3
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: keys
+              mountPath: /var/run/secrets/linkchain/keys
+              readOnly: true
+            - name: database
+              mountPath: /var/run/secrets/linkchain/database
+              readOnly: true
+            - name: linkkeys
+              mountPath: /var/run/secrets/linkchain/linkkeys
+              readOnly: true
+      volumes:
+        # The signing key files (LINKCHAIN_KEYS_DIR): one key in each file.
+        - name: keys
+          secret:
+            secretName: linkchain-keys
+            defaultMode: 0440
+        # pgpass: the passfile of LINKCHAIN_DATABASE_URL. url: the database
+        # URL file of "linkchain grant-role --database-url-file".
+        - name: database
+          secret:
+            secretName: linkchain-database
+            defaultMode: 0440
+        # runtime.json: the LinkKeys runtime file (LINKCHAIN_LINKKEYS_RUNTIME).
+        - name: linkkeys
+          secret:
+            secretName: linkchain-linkkeys
+            defaultMode: 0440

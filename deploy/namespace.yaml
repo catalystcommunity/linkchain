@@ -1,0 +1,7 @@
+# The namespace of linkchain (docs/design.md section 13).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: linkchain
+  labels:
+    app.kubernetes.io/name: linkchain

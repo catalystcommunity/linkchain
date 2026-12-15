@@ -61,6 +61,82 @@ not start with an EdDSA key file that has no `linkchain_aud`. All EdDSA keys
 of an audience verify its tokens and are in its JWKS; the key that
 `LINKCHAIN_SIGNING_KIDS` names for the audience signs.
 
+## Run linkchain locally
+
+You need Go 1.27, a PostgreSQL, and the LinkKeys runtime file of an RP
+account (design section 17, D1). Keep the secret files outside the
+repository; this example uses `~/linkchain-dev`.
+
+1. Build the binary and make a signing key. `keygen` prints the kid of
+   the key.
+
+   ```sh
+   go build -o linkchain ./cmd/linkchain
+   mkdir -p ~/linkchain-dev/keys
+   ./linkchain keygen --alg ML-DSA-44 --out ~/linkchain-dev/keys/mldsa.json
+   ```
+
+2. Start a database. For example, PostgreSQL 18 in a container, with
+   the password in a passfile (mode 600):
+
+   ```sh
+   docker run -d --name linkchain-db -p 127.0.0.1:5432:5432 \
+     -e POSTGRES_USER=linkchain -e POSTGRES_PASSWORD=dev-only -e POSTGRES_DB=linkchain postgres:18
+   echo '127.0.0.1:5432:linkchain:linkchain:dev-only' > ~/linkchain-dev/pgpass
+   chmod 600 ~/linkchain-dev/pgpass
+   ```
+
+3. Set the variables (design section 13) and start the server. Secrets
+   come from files: `LINKCHAIN_DATABASE_URL` cannot have a password, so it
+   names the passfile. `LINKCHAIN_PUBLIC_URL` must be an https origin on
+   the RP domain of the runtime file, or a subdomain of it.
+
+   ```sh
+   export LINKCHAIN_PUBLIC_URL=https://linkchain.example.local
+   export LINKCHAIN_DATABASE_URL="postgres://linkchain@127.0.0.1:5432/linkchain?sslmode=disable&passfile=$HOME/linkchain-dev/pgpass"
+   export LINKCHAIN_KEYS_DIR=~/linkchain-dev/keys
+   export LINKCHAIN_SIGNING_KIDS=ML-DSA-44=<the kid that keygen printed>
+   export LINKCHAIN_LINKKEYS_RUNTIME=~/linkchain-dev/runtime.json
+   ./linkchain
+   ```
+
+   The server listens on `LINKCHAIN_LISTEN` (default `:8080`), applies the
+   database migrations, and writes JSON log lines to standard output.
+   `GET /healthz` is 200 while the process runs. `GET /readyz` is 200 only
+   when the database answers a ping within 2 seconds and the signing keys
+   loaded; otherwise it is 503 with a short reason:
+
+   ```sh
+   curl -i http://127.0.0.1:8080/readyz
+   ```
+
+4. Give the first admin the role `linkchain.admin`. No admin exists yet,
+   so `grant-role` writes the role row directly in the database, with
+   `granted_by` "bootstrap". It reads the database URL from a file, which
+   can have the password. It refuses a subject or a role name that is not
+   valid.
+
+   ```sh
+   echo "$LINKCHAIN_DATABASE_URL" > ~/linkchain-dev/database-url
+   ./linkchain grant-role --database-url-file ~/linkchain-dev/database-url \
+     --subject user:<LinkKeys user ID>@<domain> --role linkchain.admin
+   ```
+
+   A person's subject is `user:<LinkKeys user ID>@<domain>`; the log line
+   `"msg":"sign-in"` shows it in `sub` after a sign-in.
+
+A browser sign-in needs an https proxy at `LINKCHAIN_PUBLIC_URL` that
+forwards to the server. A CLI sign-in is not part of slice 1: a program
+signs in with `begin-login` and `poll-login` (design section 8).
+
+## Image and deploy
+
+`docker build -t linkchain .` builds the image: a static binary
+(`CGO_ENABLED=0`, built on `golang:1.27-bookworm`) on
+`gcr.io/distroless/static-debian12:nonroot`, with the binary as the entry
+point and port 8080. [deploy/](deploy/README.md) has the Kubernetes
+manifests and the list of the secrets to make.
+
 ## Contract
 
 The API contract is `contracts/linkchain.csil`. After a change of the

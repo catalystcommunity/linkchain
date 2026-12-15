@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -61,6 +62,23 @@ func validSubject(s string) bool {
 		return i > 0 && userIDRE.MatchString(rest[:i]) && validDomain(rest[i+1:])
 	}
 	return nameRE.MatchString(s)
+}
+
+// CheckSubjectName gives an error when s is not a subject of section 3.1.
+// The CLI grant-role uses it (and CheckRoleName) before it writes a row.
+func CheckSubjectName(s string) error {
+	if !validSubject(s) {
+		return fmt.Errorf("subject: %q is not %s", s, subjectGrammar)
+	}
+	return nil
+}
+
+// CheckRoleName gives an error when r is not a role name of section 6.1.
+func CheckRoleName(r string) error {
+	if !roleRE.MatchString(r) {
+		return fmt.Errorf("role: %q is not %s", r, roleGrammar)
+	}
+	return nil
 }
 
 // validRedirect reports whether e is an entry of redirect_uris (section

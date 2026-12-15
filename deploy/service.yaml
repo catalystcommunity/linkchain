@@ -1,0 +1,19 @@
+# The Service of linkchain: port 80 to the port http (8080) of the pod. The
+# public URL (LINKCHAIN_PUBLIC_URL) needs an https proxy or ingress in
+# front of it; that is not part of these files.
+apiVersion: v1
+kind: Service
+metadata:
+  name: linkchain
+  namespace: linkchain
+  labels:
+    app.kubernetes.io/name: linkchain
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: linkchain
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

@@ -170,6 +170,11 @@ func (s *Service) key(kid string) *token.Key {
 	return nil
 }
 
+// KeysLoaded reports whether the signing keys loaded: the service has its
+// active ML-DSA-44 key, which New checked with a test signature. GET
+// /readyz needs it (section 14).
+func (s *Service) KeysLoaded() bool { return s != nil && s.signing != nil }
+
 func (s *Service) now() time.Time {
 	if s.cfg.Now != nil {
 		return s.cfg.Now()
