@@ -332,19 +332,25 @@ func (s *Service) pollResult(ctx context.Context, l store.Login, code *string) (
 	case store.LoginDelivered:
 		return api.PollLoginResponse{Status: "complete", Subject: ptr(l.Subject)}, true, nil
 	case store.LoginComplete:
-		if code == nil || *code == "" {
+		// The code works until the login expires: the code page says so.
+		expired := s.now().UnixMilli() >= l.ExpiresMs
+		if !expired && (code == nil || *code == "") {
 			return api.PollLoginResponse{Status: "needs_code", Subject: ptr(l.Subject), ExpiresMs: ptr(uint64(l.ExpiresMs))}, true, nil
 		}
-		if !codeRE.MatchString(*code) || !equal(store.Hash(*code), l.CodeHash) {
-			// A wrong code fails the login, and its session ends: the
-			// credential of the login never works.
+		if expired || !codeRE.MatchString(*code) || !equal(store.Hash(*code), l.CodeHash) {
+			// A wrong or expired code fails the login, and its session
+			// ends: the credential of the login never works.
 			if _, err := s.cfg.DB.MarkLogin(ctx, l.LoginHash, store.LoginComplete, store.LoginFailed, store.LoginChange{}); err != nil && !errors.Is(err, store.ErrNotFound) {
 				return api.PollLoginResponse{}, true, err
 			}
 			if err := s.cfg.DB.EndSession(ctx, l.SID, s.now().UnixMilli()); err != nil {
 				return api.PollLoginResponse{}, true, err
 			}
-			s.log().Warn("sign-in refused", "code", "wrong_code", "sub", l.Subject, "client", l.Client, "sid", l.SID)
+			why := "wrong_code"
+			if expired {
+				why = "code_expired"
+			}
+			s.log().Warn("sign-in refused", "code", why, "sub", l.Subject, "client", l.Client, "sid", l.SID)
 			return api.PollLoginResponse{Status: "failed"}, true, nil
 		}
 		credential, err := s.cfg.DB.TakeCredential(ctx, l.LoginHash, l.CodeHash)
