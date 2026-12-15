@@ -1,0 +1,209 @@
+options {
+  go_package: "linkchainapi",
+}
+
+;;; The linkchain contract (docs/design.md, section 7). A call is POST
+;;; /rpc/<Service>/<operation> with a CBOR body. Times and durations are
+;;; integers in milliseconds (_ms).
+;;;
+;;; Many systems use this contract (section 7.3): a new field is optional,
+;;; an arm of a union is only appended, and an operation is never renamed or
+;;; removed. A change that breaks a client is a new service name, for
+;;; example TokenServiceV2. Do not name an operation with a keyword of
+;;; Python, Go, TypeScript, or Kotlin.
+
+;;; The one error shape of all operations (section 5.5). code is, for
+;;; example, "credential_invalid" or "scope_not_allowed". missing_scopes
+;;; lists the requested scopes that are not permitted. (The name is not
+;;; Error: the generated DecodeError would clash with the dispatch code.)
+ServiceError = {
+  code: text,
+  message: text,
+  ? missing_scopes: [* text],
+}
+
+;;; Starts a LinkKeys sign-in. Caller: anyone. client is the name of the
+;;; audience that the person signs in for. identity_hint is "user@domain".
+;;; return_url must start with an origin in redirect_uris of the audience,
+;;; or use a reverse-DNS scheme in that list (section 8.2). Open url in a
+;;; browser, then poll with login_id. Keep login_id secret: it does not go
+;;; to the browser.
+BeginLoginRequest = {
+  client: text,
+  ? identity_hint: text,
+  ? return_url: text,
+}
+BeginLoginResponse = {
+  login_id: text,
+  url: text,
+  expires_ms: uint,
+}
+
+;;; Caller: the holder of login_id. status is "pending", "needs_code",
+;;; "complete", or "failed". needs_code: the browser sign-in is complete;
+;;; poll again with code. The credential comes one time, with the correct
+;;; code. wait_ms is the longest wait for a change (a long poll).
+PollLoginRequest = { login_id: text, ? wait_ms: uint, ? code: text }
+PollLoginResponse = {
+  status: text,
+  ? credential: text,
+  ? subject: text,
+  ? expires_ms: uint,
+}
+
+;;; Turns a credential into a token for one audience (RFC 8693, section
+;;; 5.2). Caller: the holder of a credential. subject_token is the
+;;; credential. subject_token_type is "urn:linkchain:token-type:credential"
+;;; in slice 1. With no scope, the token has all permitted scopes.
+;;; actor_token and actor_token_type are reserved for delegation; slice 1
+;;; refuses them. An exchange for the audience "linkchain" is a renewal
+;;; (section 5.4).
+ExchangeRequest = {
+  subject_token: text,
+  subject_token_type: text,
+  audience: text,
+  ? scope: [* text],
+  ? actor_token: text,
+  ? actor_token_type: text,
+}
+;;; scope lists the scopes of the token.
+ExchangeResponse = {
+  token: text,
+  audience: text,
+  subject: text,
+  scope: [* text],
+  expires_ms: uint,
+}
+
+;;; The token of the caller. Caller: any token. name is a display name,
+;;; never an identifier.
+WhoAmIRequest = {}
+WhoAmIResponse = {
+  subject: text,
+  audience: text,
+  scope: [* text],
+  expires_ms: uint,
+  ? name: text,
+}
+
+;;; Ends the session of the caller. Caller: a person's credential.
+EndSessionRequest = {}
+EndSessionResponse = {}
+
+;;; Makes a credential (aud "linkchain") for a service, runner, inference,
+;;; or bridge subject, with a life of ttl_ms (section 5.1). Caller:
+;;; linkchain:admin. It takes no scopes: scopes come from roles at exchange
+;;; time. It refuses user: subjects. A ttl_ms over the cap fails with
+;;; "ttl_exceeds_cap".
+MintRequest = { subject: text, ttl_ms: uint }
+MintResponse = { credential: text, subject: text, expires_ms: uint }
+
+;;; stop-subject sets the stop time of a subject (section 5.6). A
+;;; credential issued before the stop time does not renew and does not
+;;; exchange. For a person, it also ends all sessions. start-subject ends
+;;; the stop. Caller: linkchain:admin. stopped_ms is absent when the
+;;; subject is not stopped.
+StopSubjectRequest = { subject: text }
+StartSubjectRequest = { subject: text }
+SubjectState = { subject: text, ? stopped_ms: uint }
+
+;;; Caller of the role operations: linkchain:roles.
+RoleAssignment = { subject: text, role: text, granted_by: text, granted_ms: uint }
+;;; One of subject or role is set: the roles of a subject, or the subjects
+;;; of a role.
+ListRolesRequest = { ? subject: text, ? role: text }
+ListRolesResponse = { assignments: [* RoleAssignment] }
+;;; Replaces the roles of one subject in one transaction. Rows that stay
+;;; keep granted_by and granted_ms.
+SetSubjectRolesRequest = { subject: text, roles: [* text] }
+;;; Replaces the subjects of one role in one transaction. Rows that stay
+;;; keep granted_by and granted_ms.
+SetRoleSubjectsRequest = { role: text, subjects: [* text] }
+;;; The subjects that signed in, newest first. limit default 100, at most
+;;; 1000.
+ListUsersRequest = { ? limit: uint }
+;;; name is the display name of the newest session that has one.
+KnownUser = { subject: text, last_seen_ms: uint, ? name: text }
+ListUsersResponse = { users: [* KnownUser] }
+
+;;; An audience (section 6.2). alg is "ML-DSA-44" or "EdDSA".
+;;; allowed_domains: the LinkKeys domains whose people can get a token.
+;;; strong_scopes: section 6.4. owners: the subjects that can change the
+;;; role map. redirect_uris: the origins and reverse-DNS schemes that
+;;; return_url of begin-login can use (section 8.2). policy_ref is empty in
+;;; slice 1. Caller of the audience operations: linkchain:admin (create,
+;;; change) or an owner of the audience (read).
+Audience = {
+  name: text,
+  alg: text,
+  max_ttl_ms: uint,
+  allowed_domains: [* text],
+  strong_scopes: [* text],
+  owners: [* text],
+  redirect_uris: [* text],
+  policy_ref: text,
+  created_ms: uint,
+  created_by: text,
+}
+ListAudiencesRequest = {}
+ListAudiencesResponse = { audiences: [* Audience] }
+GetAudienceRequest = { name: text }
+;;; Creates or replaces an audience. An absent field gets its default: alg
+;;; "ML-DSA-44", max_ttl_ms 3600000 (1 hour; at most 24 hours), and empty
+;;; lists. linkchain sets created_ms and created_by.
+PutAudienceRequest = {
+  name: text,
+  ? alg: text,
+  ? max_ttl_ms: uint,
+  ? allowed_domains: [* text],
+  ? strong_scopes: [* text],
+  ? owners: [* text],
+  ? redirect_uris: [* text],
+}
+
+;;; One row of the role map of an audience (section 6.2). A scope can have
+;;; the variable {owner} (section 6.5). Caller of the role map operations:
+;;; an owner of the audience, or linkchain:admin.
+RoleScope = {
+  audience: text,
+  role: text,
+  scope: text,
+  granted_by: text,
+  granted_ms: uint,
+}
+;;; The role map of one audience. With role, only the rows of that role.
+ListRoleScopesRequest = { audience: text, ? role: text }
+ListRoleScopesResponse = { role_scopes: [* RoleScope] }
+;;; Replaces the scopes of one role in one audience in one transaction.
+;;; Rows that stay keep granted_by and granted_ms. The response has the
+;;; rows of that role.
+SetRoleScopesRequest = { audience: text, role: text, scopes: [* text] }
+
+;;; Sets the owner slug of a subject (section 6.5). slug matches
+;;; [a-z0-9-]{1,32}. It is never a display name. Caller: linkchain:admin.
+SetOwnerSlugRequest = { subject: text, slug: text }
+OwnerSlug = { slug: text, subject: text }
+
+service TokenService {
+  begin-login: BeginLoginRequest -> BeginLoginResponse,
+  poll-login: PollLoginRequest -> PollLoginResponse,
+  exchange: ExchangeRequest -> ExchangeResponse,
+  who-am-i: WhoAmIRequest -> WhoAmIResponse,
+  end-session: EndSessionRequest -> EndSessionResponse,
+}
+
+service AdminService {
+  mint: MintRequest -> MintResponse,
+  stop-subject: StopSubjectRequest -> SubjectState,
+  start-subject: StartSubjectRequest -> SubjectState,
+  list-roles: ListRolesRequest -> ListRolesResponse,
+  set-subject-roles: SetSubjectRolesRequest -> ListRolesResponse,
+  set-role-subjects: SetRoleSubjectsRequest -> ListRolesResponse,
+  list-users: ListUsersRequest -> ListUsersResponse,
+  list-audiences: ListAudiencesRequest -> ListAudiencesResponse,
+  get-audience: GetAudienceRequest -> Audience,
+  put-audience: PutAudienceRequest -> Audience,
+  list-role-scopes: ListRoleScopesRequest -> ListRoleScopesResponse,
+  set-role-scopes: SetRoleScopesRequest -> ListRoleScopesResponse,
+  set-owner-slug: SetOwnerSlugRequest -> OwnerSlug,
+}

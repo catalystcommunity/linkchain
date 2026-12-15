@@ -9,8 +9,8 @@ import (
 )
 
 // The tests run the real tools/check.sh with /bin/sh, the interpreter of its
-// first line, in a small repository with a root module and one tools/
-// module.
+// first line, in a small repository with a root module, one tools/ module,
+// and a stub tools/gen-check.sh.
 
 const (
 	goodMain = "package main\n\nfunc main() {}\n"
@@ -20,6 +20,9 @@ const (
 	vetBad = "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Printf(\"%d %d\\n\", 1) }\n"
 	// gofmt changes the spacing.
 	unformatted = "package main\n\nfunc   main( ) {}\n"
+	// Stubs of tools/gen-check.sh.
+	genCheckOK   = "#!/bin/sh\necho GEN-CHECK RAN\n"
+	genCheckFail = "#!/bin/sh\necho generated code differs from the contract: api/types.gen.go\nexit 1\n"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -42,6 +45,7 @@ func repo(t *testing.T) string {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(dir, "tools", "check.sh"), string(script))
+	writeFile(t, filepath.Join(dir, "tools", "gen-check.sh"), genCheckOK)
 	writeFile(t, filepath.Join(dir, "go.mod"), "module example.local/root\n\ngo 1.27.0\n")
 	writeFile(t, filepath.Join(dir, "main.go"), goodMain)
 	writeFile(t, filepath.Join(dir, "main_test.go"), goodTest)
@@ -51,18 +55,23 @@ func repo(t *testing.T) string {
 	return dir
 }
 
+// runCmd runs cmd and gives its exit status and its combined output.
+func runCmd(t *testing.T, cmd *exec.Cmd) (int, string) {
+	t.Helper()
+	out, err := cmd.CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode(), string(out)
+	} else if err != nil {
+		t.Fatalf("run %v: %v", cmd.Args, err)
+	}
+	return 0, string(out)
+}
+
 func check(t *testing.T, dir string) (int, string) {
 	t.Helper()
 	cmd := exec.Command("/bin/sh", filepath.Join(dir, "tools", "check.sh"))
 	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return ee.ExitCode(), string(out)
-		}
-		t.Fatalf("run check.sh: %v", err)
-	}
-	return 0, string(out)
+	return runCmd(t, cmd)
 }
 
 func TestCheckPasses(t *testing.T) {
@@ -71,6 +80,7 @@ func TestCheckPasses(t *testing.T) {
 		t.Fatalf("exit %d, want 0:\n%s", code, out)
 	}
 	for _, want := range []string{
+		"== generated code\nGEN-CHECK RAN\n== gofmt\n",
 		"== go vet + go test: .\n",
 		"== go vet + go test: tools/sub\n",
 		"ALL CHECKS PASSED",
@@ -94,6 +104,7 @@ func TestCheckFails(t *testing.T) {
 		{"vet tools module", "tools/sub/main.go", vetBad, "fmt.Printf format %d reads arg #2, but call has 1 arg"},
 		{"test root", "main_test.go", failTest, "broken on purpose"},
 		{"test tools module", "tools/sub/main_test.go", failTest, "broken on purpose"},
+		{"generated code", "tools/gen-check.sh", genCheckFail, "generated code differs from the contract: api/types.gen.go"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -191,13 +202,7 @@ func TestCIJobRunsCheckOfSourceCheckout(t *testing.T) {
 		cmd := exec.Command("/bin/sh", "-c", command)
 		cmd.Dir = jobDir
 		cmd.Env = append(os.Environ(), "GOWORK=off", "REACTORCIDE_CODE_DIR="+src)
-		out, err := cmd.CombinedOutput()
-		if ee, ok := err.(*exec.ExitError); ok {
-			return ee.ExitCode(), string(out)
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		return 0, string(out)
+		return runCmd(t, cmd)
 	}
 
 	code, out := run(repo(t))
@@ -210,5 +215,110 @@ func TestCIJobRunsCheckOfSourceCheckout(t *testing.T) {
 	code, out = run(bad)
 	if code == 0 || !strings.Contains(out, "broken on purpose") || strings.Contains(out, "WRONG CHECKOUT") {
 		t.Fatalf("bad checkout: exit %d, want a failure of its test:\n%s", code, out)
+	}
+}
+
+// genCheckTree copies the parts of this repository that tools/gen-check.sh
+// reads into a new directory: the contract, the generator scripts,
+// dispatchgen, and the generated files of api/.
+func genCheckTree(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, d := range []string{"contracts", "tools/dispatchgen"} {
+		if err := os.CopyFS(filepath.Join(dir, d), os.DirFS(filepath.Join("..", d))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gen, err := filepath.Glob(filepath.Join("..", "api", "*.gen.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gen) == 0 {
+		t.Fatal("no generated files in api/")
+	}
+	files := map[string]string{ // source -> path in dir
+		"gen.sh":       filepath.Join("tools", "gen.sh"),
+		"gen-check.sh": filepath.Join("tools", "gen-check.sh"),
+	}
+	for _, f := range gen {
+		files[f] = filepath.Join("api", filepath.Base(f))
+	}
+	for src, dst := range files {
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, dst), string(b))
+	}
+	return dir
+}
+
+func genCheck(t *testing.T, dir string) (int, string) {
+	t.Helper()
+	return runCmd(t, exec.Command("/bin/sh", filepath.Join(dir, "tools", "gen-check.sh")))
+}
+
+// The real tools/gen-check.sh passes on the generated files of the
+// repository, and fails when a generated file differs from the contract.
+func TestGenCheck(t *testing.T) {
+	code, out := genCheck(t, genCheckTree(t))
+	if strings.Contains(out, "not checked") {
+		t.Skipf("gen-check.sh needs csilgen: %s", out)
+	}
+	if code != 0 || !strings.Contains(out, "generated code agrees with the contract") {
+		t.Fatalf("exit %d, want 0 and agreement:\n%s", code, out)
+	}
+
+	cases := []struct {
+		name   string
+		change func(t *testing.T, dir string)
+		want   []string // in the output
+	}{
+		{"generated file changed by hand", func(t *testing.T, dir string) {
+			f := filepath.Join(dir, "api", "types.gen.go")
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, f, string(b)+"\n// changed by hand\n")
+		}, []string{"generated code differs from the contract: api/types.gen.go\n"}},
+		{"generated file removed", func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "api", "client.gen.go")); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"generated code differs from the contract: api/client.gen.go\n"}},
+		{"generated file with no contract", func(t *testing.T, dir string) {
+			writeFile(t, filepath.Join(dir, "api", "extra.gen.go"), "package linkchainapi\n")
+		}, []string{"generated file with no contract: api/extra.gen.go\n"}},
+		{"contract changed without gen.sh", func(t *testing.T, dir string) {
+			f := filepath.Join(dir, "contracts", "linkchain.csil")
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := "  ? missing_scopes: [* text],\n"
+			if !strings.Contains(string(b), old) {
+				t.Fatalf("the contract has no %q", old)
+			}
+			writeFile(t, f, strings.Replace(string(b), old, old+"  ? detail: text,\n", 1))
+		}, []string{
+			"generated code differs from the contract: api/codec.gen.go\n",
+			"generated code differs from the contract: api/types.gen.go\n",
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := genCheckTree(t)
+			tc.change(t, dir)
+			code, out := genCheck(t, dir)
+			if code == 0 {
+				t.Fatalf("exit 0, want a failure:\n%s", out)
+			}
+			for _, want := range append(tc.want, "Do not edit generated files.") {
+				if !strings.Contains(out, want) {
+					t.Fatalf("output has no %q:\n%s", want, out)
+				}
+			}
+		})
 	}
 }
