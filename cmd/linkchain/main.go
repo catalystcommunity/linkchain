@@ -10,6 +10,11 @@
 // "linkchain grant-role --database-url-file FILE --subject S --role R" adds
 // one role in the database (granted_by "bootstrap"), so the first admin can
 // get linkchain.admin before any admin exists.
+// "linkchain allow-domain --database-url-file FILE --audience A --domain D"
+// adds one domain to allowed_domains of an audience in the database, so the
+// first admin can sign in before any admin can call put-audience.
+// LINKCHAIN_BOOTSTRAP_DOMAINS does the same for the audience linkchain at
+// start, only while its allowed_domains is empty.
 package main
 
 import (
@@ -76,6 +81,9 @@ type config struct {
 	// signin is the sign-in configuration with no database, LinkKeys
 	// client, or log yet.
 	signin server.Config
+	// bootstrapDomains (LINKCHAIN_BOOTSTRAP_DOMAINS) go into allowed_domains
+	// of the audience linkchain at start when it has none.
+	bootstrapDomains []string
 }
 
 // loadConfig reads the LINKCHAIN_* variables and the files that they name.
@@ -112,7 +120,27 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if c.signin.TrustedProxies, err = parseProxies(getenv("LINKCHAIN_TRUSTED_PROXIES")); err != nil {
 		return c, fmt.Errorf("LINKCHAIN_TRUSTED_PROXIES: %w", err)
 	}
+	if c.bootstrapDomains, err = parseDomains(getenv("LINKCHAIN_BOOTSTRAP_DOMAINS")); err != nil {
+		return c, fmt.Errorf("LINKCHAIN_BOOTSTRAP_DOMAINS: %w", err)
+	}
 	return c, nil
+}
+
+// parseDomains reads a comma-separated list of domains, each by the rule of
+// allowed_domains of put-audience.
+func parseDomains(s string) ([]string, error) {
+	var out []string
+	for _, entry := range strings.Split(s, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if err := server.CheckDomain(entry); err != nil {
+			return nil, err
+		}
+		out = append(out, entry)
+	}
+	return out, nil
 }
 
 var dsnPassword = regexp.MustCompile(`(^|\s)password\s*=`)
@@ -241,6 +269,10 @@ func runOn(ctx context.Context, l net.Listener, cfg config, log *slog.Logger) er
 		return fmt.Errorf("database: %w", err)
 	}
 	defer db.Close()
+	if err := bootstrapDomains(ctx, db, cfg.bootstrapDomains, log); err != nil {
+		l.Close()
+		return err
+	}
 	sc := cfg.signin
 	sc.DB = db
 	sc.LinkKeys = &linkkeys.Client{RP: linkkeys.NewRpClient(cfg.runtime.Transport()), RPDomain: cfg.runtime.RPDomain}
@@ -251,6 +283,26 @@ func runOn(ctx context.Context, l net.Listener, cfg config, log *slog.Logger) er
 		return err
 	}
 	return serve(ctx, l, log, newHandler(svc.Handler(), readiness(db, svc.KeysLoaded)))
+}
+
+// bootstrapDomains adds domains to allowed_domains of the audience
+// linkchain when it has none, so the first admin can sign in. An audience
+// that allows a domain already stays as it is: put-audience changes it from
+// then on. It logs what changed.
+func bootstrapDomains(ctx context.Context, db *store.DB, domains []string, log *slog.Logger) error {
+	if len(domains) == 0 {
+		return nil
+	}
+	a, added, err := db.AddAllowedDomains(ctx, server.Audience, domains, true)
+	if err != nil {
+		return fmt.Errorf("LINKCHAIN_BOOTSTRAP_DOMAINS: %w", err)
+	}
+	if len(added) == 0 {
+		log.Info("bootstrap domains not added: the audience allows domains already", "audience", a.Name, "allowed_domains", a.AllowedDomains)
+		return nil
+	}
+	log.Info("bootstrap domains added", "audience", a.Name, "added", added, "allowed_domains", a.AllowedDomains)
+	return nil
 }
 
 // readyTimeout is the longest wait for the database ping of GET /readyz.

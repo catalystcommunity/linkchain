@@ -16,8 +16,10 @@ func command(args []string, stdout, stderr io.Writer) error {
 		return keygen(args[1:], stdout, stderr)
 	case "grant-role":
 		return grantRole(args[1:], stdout, stderr)
+	case "allow-domain":
+		return allowDomain(args[1:], stdout, stderr)
 	}
-	return fmt.Errorf("unknown command %q (commands: keygen, grant-role)", args[0])
+	return fmt.Errorf("unknown command %q (commands: keygen, grant-role, allow-domain)", args[0])
 }
 
 // keygen writes a new signing key to a new key file of mode 600 and prints

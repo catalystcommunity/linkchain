@@ -71,6 +71,12 @@ spec:
             # Slice 2 only (section 12.3).
             - name: LINKCHAIN_LEGACY_KEYS
               value: ""
+            # Comma-separated LinkKeys domains, for example example.local.
+            # At start, they go into allowed_domains of the audience
+            # linkchain only while it has no domain (deploy/README.md, the
+            # first admin). Empty: none.
+            - name: LINKCHAIN_BOOTSTRAP_DOMAINS
+              value: ""
           # Ready only when the database answers (a ping of at most 2 s)
           # and the signing keys loaded.
           readinessProbe:
@@ -121,7 +127,8 @@ spec:
             secretName: linkchain-keys
             defaultMode: 0440
         # pgpass: the passfile of LINKCHAIN_DATABASE_URL. url: the database
-        # URL file of "linkchain grant-role --database-url-file".
+        # URL file of "linkchain allow-domain" and "linkchain grant-role"
+        # (--database-url-file).
         - name: database
           secret:
             secretName: linkchain-database

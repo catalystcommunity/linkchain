@@ -697,6 +697,7 @@ The AAD stays `<owner>\n<system>`.
 | `LINKCHAIN_SESSION_MAX` | `720h` | longest session |
 | `LINKCHAIN_TRUSTED_PROXIES` | empty | proxies whose `X-Forwarded-For` counts |
 | `LINKCHAIN_LEGACY_KEYS` | empty | slice 2 only (section 12.3) |
+| `LINKCHAIN_BOOTSTRAP_DOMAINS` | empty | comma-separated domains for `allowed_domains` of the audience `linkchain`, set at start only while it is empty |
 
 Migrations: ordered SQL files, embedded, with a table
 `schema_migrations`. One change in each file.

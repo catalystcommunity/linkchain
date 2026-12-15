@@ -63,6 +63,7 @@ Deployment. Keep the files out of the repository.
 2. `linkchain-database`: the database URL file and the PostgreSQL
    passfile (mounted at `/var/run/secrets/linkchain/database`).
    - `url`: the database URL file, for
+     `linkchain allow-domain --database-url-file` and
      `linkchain grant-role --database-url-file`. It can be the value of
      `LINKCHAIN_DATABASE_URL`, or the same URL with the password.
    - `pgpass`: the passfile that `LINKCHAIN_DATABASE_URL` names in
@@ -110,16 +111,40 @@ linkchain applies its database migrations at start. The pod is ready when
 
 ## The first admin
 
-No admin exists after the first start, so no one can call
-`set-subject-roles`. Give the first admin the role `linkchain.admin` with
-`grant-role`, in the pod (the image has the binary and no shell):
+After the first start, the audience `linkchain` has no `allowed_domains`,
+so nobody can sign in ("People of <domain> cannot sign in to
+linkchain."), and no admin exists, so no one can call `put-audience` or
+`set-subject-roles`. Make the first admin in this order. Run the commands
+in the pod (the image has the binary and no shell); they write directly in
+the database, print what changed, and change nothing on a second run.
 
-```sh
-kubectl -n linkchain exec deploy/linkchain -- /linkchain grant-role \
-  --database-url-file /var/run/secrets/linkchain/database/url \
-  --subject user:REPLACE-WITH-THE-USER-ID@example.local \
-  --role linkchain.admin
-```
+1. Allow the LinkKeys domain of the first admin with `allow-domain`. It
+   refuses a domain that `put-audience` refuses (lowercase ASCII, no
+   trailing dot).
 
-The subject of a person is `user:<LinkKeys user ID>@<domain>`. After a
-sign-in, the log line `"msg":"sign-in"` shows it in `sub`.
+   ```sh
+   kubectl -n linkchain exec deploy/linkchain -- /linkchain allow-domain \
+     --database-url-file /var/run/secrets/linkchain/database/url \
+     --audience linkchain --domain example.local
+   ```
+
+   Or set `LINKCHAIN_BOOTSTRAP_DOMAINS` in `deployment.yaml`
+   (comma-separated, for example `example.local,corp.example`). At each
+   start, linkchain adds those domains to the audience `linkchain` only
+   while its `allowed_domains` is empty, and logs `"msg":"bootstrap
+   domains added"`. After that, a start changes nothing: change the
+   domains with `put-audience` or `allow-domain`. A domain that is not
+   valid stops the start.
+
+2. Sign in as the first admin. After a sign-in, the log line
+   `"msg":"sign-in"` shows the subject in `sub`:
+   `user:<LinkKeys user ID>@<domain>`.
+
+3. Give the first admin the role `linkchain.admin` with `grant-role`:
+
+   ```sh
+   kubectl -n linkchain exec deploy/linkchain -- /linkchain grant-role \
+     --database-url-file /var/run/secrets/linkchain/database/url \
+     --subject user:REPLACE-WITH-THE-USER-ID@example.local \
+     --role linkchain.admin
+   ```

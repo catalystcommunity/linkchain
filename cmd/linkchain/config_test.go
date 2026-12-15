@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +19,7 @@ import (
 	api "github.com/catalystcommunity/linkchain/api"
 	"github.com/catalystcommunity/linkchain/internal/fakelk"
 	"github.com/catalystcommunity/linkchain/internal/rpc"
+	"github.com/catalystcommunity/linkchain/internal/store"
 	"github.com/catalystcommunity/linkchain/internal/testenv"
 	"github.com/catalystcommunity/linkchain/internal/token"
 )
@@ -60,7 +63,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if c.listen != ":8080" || c.databaseURL != env["LINKCHAIN_DATABASE_URL"] || c.signin.PublicURL != publicURL ||
 		len(c.signin.Keys) != 1 || c.signin.Keys[0].KID() != kid || c.signin.SigningKIDs[token.MLDSA44] != kid ||
 		c.runtime.RPDomain != "example.local" || c.runtime.APIKey != "the-api-key" ||
-		c.signin.SessionIdle != 24*time.Hour || c.signin.SessionMax != 720*time.Hour || len(c.signin.TrustedProxies) != 0 {
+		c.signin.SessionIdle != 24*time.Hour || c.signin.SessionMax != 720*time.Hour || len(c.signin.TrustedProxies) != 0 ||
+		len(c.bootstrapDomains) != 0 {
 		t.Fatalf("config = %+v", c)
 	}
 }
@@ -87,6 +91,7 @@ func TestLoadConfigAllVariables(t *testing.T) {
 	env["LINKCHAIN_SESSION_IDLE"] = "2h"
 	env["LINKCHAIN_SESSION_MAX"] = "48h"
 	env["LINKCHAIN_TRUSTED_PROXIES"] = "10.0.0.0/8, 192.0.2.7,fd00::/8, ::ffff:198.51.100.1"
+	env["LINKCHAIN_BOOTSTRAP_DOMAINS"] = " example.local,,corp.example "
 	c, err := loadConfig(getenvOf(env))
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +99,8 @@ func TestLoadConfigAllVariables(t *testing.T) {
 	wantProxies := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.7/32"),
 		netip.MustParsePrefix("fd00::/8"), netip.MustParsePrefix("198.51.100.1/32")}
 	if c.listen != "127.0.0.1:9999" || len(c.signin.Keys) != 2 || c.signin.SigningKIDs["nats"] != ed.KID() || c.signin.Keys[1].Audience() != "nats" ||
-		c.signin.SessionIdle != 2*time.Hour || c.signin.SessionMax != 48*time.Hour || !reflect.DeepEqual(c.signin.TrustedProxies, wantProxies) {
+		c.signin.SessionIdle != 2*time.Hour || c.signin.SessionMax != 48*time.Hour || !reflect.DeepEqual(c.signin.TrustedProxies, wantProxies) ||
+		!reflect.DeepEqual(c.bootstrapDomains, []string{"example.local", "corp.example"}) {
 		t.Fatalf("config = %+v", c)
 	}
 }
@@ -145,6 +151,10 @@ func TestLoadConfigErrors(t *testing.T) {
 		"bad session idle": {func(env map[string]string) { env["LINKCHAIN_SESSION_IDLE"] = "soon" }, `LINKCHAIN_SESSION_IDLE: "soon" is not a duration`},
 		"bad session max":  {func(env map[string]string) { env["LINKCHAIN_SESSION_MAX"] = "0s" }, `LINKCHAIN_SESSION_MAX: "0s" is not a duration`},
 		"bad proxy":        {func(env map[string]string) { env["LINKCHAIN_TRUSTED_PROXIES"] = "10.0.0.0/8,proxy" }, `LINKCHAIN_TRUSTED_PROXIES: "proxy" is not an address`},
+		"bad bootstrap domain": {func(env map[string]string) { env["LINKCHAIN_BOOTSTRAP_DOMAINS"] = "example.local,Corp.Example" },
+			`LINKCHAIN_BOOTSTRAP_DOMAINS: domain: "Corp.Example" is not a domain (lowercase ASCII, no trailing dot)`},
+		"bootstrap domain with a trailing dot": {func(env map[string]string) { env["LINKCHAIN_BOOTSTRAP_DOMAINS"] = "example.local." },
+			`LINKCHAIN_BOOTSTRAP_DOMAINS: domain: "example.local." is not a domain`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := testConfig(t)
@@ -248,5 +258,125 @@ func TestRunServesSignIn(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge || !strings.Contains(string(body), "request body larger than 65536 bytes") {
 		t.Fatalf("body over 64 KB: %d %s", resp.StatusCode, body)
+	}
+}
+
+// startRun serves runOn with cfg on a new listener until the returned stop
+// is called; stop gives the result of runOn.
+func startRun(t *testing.T, cfg config, log *slog.Logger) (base string, stop func() error) {
+	t.Helper()
+	oldDelay, oldTimeout := rpc.DrainDelay, rpc.DrainTimeout
+	rpc.DrainDelay, rpc.DrainTimeout = 10*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { rpc.DrainDelay, rpc.DrainTimeout = oldDelay, oldTimeout })
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runOn(ctx, l, cfg, log) }()
+	base = "http://" + l.Addr().String()
+	for range 100 {
+		select {
+		case err := <-done:
+			cancel()
+			t.Fatalf("runOn stopped at start: %v", err)
+		default:
+		}
+		if code, _ := request(t, http.MethodGet, base+"/readyz"); code == 200 {
+			return base, func() error { cancel(); return <-done }
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	t.Fatalf("the server did not start: %v", <-done)
+	return "", nil
+}
+
+// LINKCHAIN_BOOTSTRAP_DOMAINS fills an empty allowed_domains of the
+// audience linkchain at start, so people of those domains can sign in. When
+// the audience allows a domain already, a start changes nothing.
+func TestRunBootstrapDomains(t *testing.T) {
+	env := testConfig(t)
+	dbURL := testenv.Database(t)
+	env["LINKCHAIN_DATABASE_URL"] = dbURL
+	env["LINKCHAIN_BOOTSTRAP_DOMAINS"] = "example.local, corp.example"
+	cfg, err := loadConfig(getenvOf(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	base, stop := startRun(t, cfg, slog.New(slog.NewJSONHandler(&logs, nil)))
+	ctx := context.Background()
+	tc := api.NewTokenClient(rpc.NewClient(base, nil))
+	hint := func(s string) *string { return &s }
+	if r, err := tc.BeginLogin(ctx, api.BeginLoginRequest{Client: "linkchain", IdentityHint: hint("alice@example.local")}); err != nil || r.LoginId == "" {
+		t.Fatalf("begin-login of alice@example.local = %+v, %v", r, err)
+	}
+	if _, err := tc.BeginLogin(ctx, api.BeginLoginRequest{Client: "linkchain", IdentityHint: hint("eve@evil.example")}); err == nil ||
+		!strings.Contains(err.Error(), "identity domain evil.example is not allowed for linkchain") {
+		t.Fatalf("begin-login of eve@evil.example: %v, want not allowed", err)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("runOn: %v", err)
+	}
+	if !strings.Contains(logs.String(), `"msg":"bootstrap domains added","audience":"linkchain","added":["example.local","corp.example"],"allowed_domains":["example.local","corp.example"]`) {
+		t.Fatalf("logs have no line of the added domains:\n%s", logs.String())
+	}
+
+	db, err := store.Open(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	want := []string{"example.local", "corp.example"}
+	if a, err := db.GetAudience(ctx, "linkchain"); err != nil || !reflect.DeepEqual(a.AllowedDomains, want) {
+		t.Fatalf("audience after the first start = %+v, %v, want allowed_domains %v", a, err, want)
+	}
+
+	// A second start with other domains: the audience has domains, so it
+	// stays as it is.
+	env["LINKCHAIN_BOOTSTRAP_DOMAINS"] = "other.example"
+	if cfg, err = loadConfig(getenvOf(env)); err != nil {
+		t.Fatal(err)
+	}
+	logs.Reset()
+	_, stop = startRun(t, cfg, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err := stop(); err != nil {
+		t.Fatalf("runOn: %v", err)
+	}
+	if a, err := db.GetAudience(ctx, "linkchain"); err != nil || !reflect.DeepEqual(a.AllowedDomains, want) {
+		t.Fatalf("audience after the second start = %+v, %v, want allowed_domains %v", a, err, want)
+	}
+	if !strings.Contains(logs.String(), `"msg":"bootstrap domains not added: the audience allows domains already","audience":"linkchain","allowed_domains":["example.local","corp.example"]`) {
+		t.Fatalf("logs have no line of the unchanged audience:\n%s", logs.String())
+	}
+}
+
+// Without LINKCHAIN_BOOTSTRAP_DOMAINS a start leaves allowed_domains empty.
+func TestRunNoBootstrapDomains(t *testing.T) {
+	env := testConfig(t)
+	dbURL := testenv.Database(t)
+	env["LINKCHAIN_DATABASE_URL"] = dbURL
+	cfg, err := loadConfig(getenvOf(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	_, stop := startRun(t, cfg, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err := stop(); err != nil {
+		t.Fatalf("runOn: %v", err)
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if a, err := db.GetAudience(ctx, "linkchain"); err != nil || len(a.AllowedDomains) != 0 {
+		t.Fatalf("audience = %+v, %v, want no allowed domains", a, err)
+	}
+	if strings.Contains(logs.String(), "bootstrap domains") {
+		t.Fatalf("logs have a bootstrap line:\n%s", logs.String())
 	}
 }
