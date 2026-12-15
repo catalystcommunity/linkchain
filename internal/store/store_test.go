@@ -744,6 +744,51 @@ func TestAudiences(t *testing.T) {
 	}
 }
 
+// AddAllowedDomains adds the new domains at the end and keeps the others.
+// With onlyWhenEmpty it changes only an audience with no domain.
+func TestAddAllowedDomains(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	seed, err := db.GetAudience(ctx, "linkchain")
+	if err != nil || len(seed.AllowedDomains) != 0 {
+		t.Fatalf("seed audience = %+v, %v, want no allowed domains", seed, err)
+	}
+	a, added, err := db.AddAllowedDomains(ctx, "linkchain", []string{"example.local", "corp.example", "example.local"}, true)
+	if err != nil || !reflect.DeepEqual(added, []string{"example.local", "corp.example"}) ||
+		!reflect.DeepEqual(a.AllowedDomains, []string{"example.local", "corp.example"}) {
+		t.Fatalf("add to an empty list = %+v, %v, %v", a, added, err)
+	}
+	// The other fields stay.
+	if a.Alg != seed.Alg || a.MaxTTLMs != seed.MaxTTLMs || a.CreatedMs != seed.CreatedMs || a.CreatedBy != seed.CreatedBy {
+		t.Fatalf("audience after the add = %+v, seed %+v", a, seed)
+	}
+	// onlyWhenEmpty and a list with a domain: nothing changes.
+	a, added, err = db.AddAllowedDomains(ctx, "linkchain", []string{"other.example"}, true)
+	if err != nil || len(added) != 0 || !reflect.DeepEqual(a.AllowedDomains, []string{"example.local", "corp.example"}) {
+		t.Fatalf("add when not empty = %+v, %v, %v", a, added, err)
+	}
+	// Without onlyWhenEmpty: only the new domain, at the end.
+	a, added, err = db.AddAllowedDomains(ctx, "linkchain", []string{"corp.example", "other.example"}, false)
+	if err != nil || !reflect.DeepEqual(added, []string{"other.example"}) ||
+		!reflect.DeepEqual(a.AllowedDomains, []string{"example.local", "corp.example", "other.example"}) {
+		t.Fatalf("add of one new domain = %+v, %v, %v", a, added, err)
+	}
+	a, added, err = db.AddAllowedDomains(ctx, "linkchain", []string{"other.example"}, false)
+	if err != nil || len(added) != 0 || len(a.AllowedDomains) != 3 {
+		t.Fatalf("add of a domain that is there = %+v, %v, %v", a, added, err)
+	}
+	got, err := db.GetAudience(ctx, "linkchain")
+	if err != nil || !reflect.DeepEqual(got, a) {
+		t.Fatalf("stored = %+v, %v, want %+v", got, err, a)
+	}
+	if _, _, err := db.AddAllowedDomains(ctx, "none", []string{"example.local"}, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("add to a missing audience: %v, want ErrNotFound", err)
+	}
+	// The CHECK of the column refuses a bad domain.
+	_, _, err = db.AddAllowedDomains(ctx, "linkchain", []string{"Bad.Example"}, false)
+	wantCode(t, err, "23514")
+}
+
 func TestOwnerSlugs(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()

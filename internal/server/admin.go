@@ -81,6 +81,16 @@ func CheckRoleName(r string) error {
 	return nil
 }
 
+// CheckDomain gives an error when d is not a domain of allowed_domains:
+// the rule of put-audience (section 6.2). The CLI allow-domain and
+// LINKCHAIN_BOOTSTRAP_DOMAINS use it.
+func CheckDomain(d string) error {
+	if !validDomain(d) {
+		return fmt.Errorf("domain: %q is not %s", d, domainGrammar)
+	}
+	return nil
+}
+
 // validRedirect reports whether e is an entry of redirect_uris (section
 // 8.2): an http or https origin, or a reverse-DNS scheme of an app (with
 // or without its ":").

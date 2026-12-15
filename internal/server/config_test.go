@@ -110,4 +110,19 @@ func TestCheckNames(t *testing.T) {
 			t.Errorf("CheckRoleName(%q) = %v, want \"is not a role name\"", r, err)
 		}
 	}
+	// A domain is at most 253 characters: labels of 63, 63, 63, and 61.
+	long := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	if len(long) != 253 {
+		t.Fatalf("the long domain has %d characters, want 253", len(long))
+	}
+	for _, d := range []string{"example.local", "a", "xn--bcher-kva.example", long} {
+		if err := server.CheckDomain(d); err != nil {
+			t.Errorf("CheckDomain(%q): %v", d, err)
+		}
+	}
+	for _, d := range []string{"Example.local", "example.local.", "-a.example", "a_b.example", "user@example.local", "", long + "b"} {
+		if err := server.CheckDomain(d); err == nil || err.Error() != "domain: \""+d+"\" is not a domain (lowercase ASCII, no trailing dot)" {
+			t.Errorf("CheckDomain(%q) = %v, want \"is not a domain\"", d, err)
+		}
+	}
 }

@@ -14,7 +14,7 @@ import (
 // The variables of docs/design.md section 13.
 var section13 = []string{"LINKCHAIN_LISTEN", "LINKCHAIN_PUBLIC_URL", "LINKCHAIN_DATABASE_URL", "LINKCHAIN_KEYS_DIR",
 	"LINKCHAIN_SIGNING_KIDS", "LINKCHAIN_LINKKEYS_RUNTIME", "LINKCHAIN_SESSION_IDLE", "LINKCHAIN_SESSION_MAX",
-	"LINKCHAIN_TRUSTED_PROXIES", "LINKCHAIN_LEGACY_KEYS"}
+	"LINKCHAIN_TRUSTED_PROXIES", "LINKCHAIN_LEGACY_KEYS", "LINKCHAIN_BOOTSTRAP_DOMAINS"}
 
 func readRepoFile(t *testing.T, name string) string {
 	t.Helper()
@@ -81,6 +81,9 @@ func TestDeployment(t *testing.T) {
 	}
 	if _, err := parseProxies(env["LINKCHAIN_TRUSTED_PROXIES"]); err != nil {
 		t.Errorf("LINKCHAIN_TRUSTED_PROXIES: %v", err)
+	}
+	if _, err := parseDomains(env["LINKCHAIN_BOOTSTRAP_DOMAINS"]); err != nil {
+		t.Errorf("LINKCHAIN_BOOTSTRAP_DOMAINS: %v", err)
 	}
 	var mounts []string
 	for _, l := range strings.Split(y, "\n") {

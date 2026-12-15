@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -60,6 +61,44 @@ func (db *DB) PutAudience(ctx context.Context, a Audience) (Audience, error) {
 	  RETURNING `+audienceCols,
 		a.Name, a.Alg, a.MaxTTLMs, list(a.AllowedDomains), list(a.StrongScopes), list(a.Owners),
 		list(a.RedirectURIs), a.PolicyRef, a.CreatedMs, a.CreatedBy))
+}
+
+// AddAllowedDomains adds each domain of domains that allowed_domains of
+// audience does not have, at its end, in one transaction; the domains that
+// it has stay as they are. With onlyWhenEmpty, it changes nothing when
+// allowed_domains has a domain. It gives the audience as stored and the
+// domains that it added, in order. An audience that does not exist gives
+// ErrNotFound.
+func (db *DB) AddAllowedDomains(ctx context.Context, audience string, domains []string, onlyWhenEmpty bool) (Audience, []string, error) {
+	var out Audience
+	var added []string
+	err := pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
+		// The lock keeps the row until the commit, so two callers never
+		// both see the old list.
+		a, err := scanAudience(tx.QueryRow(ctx, `SELECT `+audienceCols+` FROM audiences WHERE name = $1 FOR UPDATE`, audience))
+		if err != nil {
+			return err
+		}
+		out = a
+		if onlyWhenEmpty && len(a.AllowedDomains) > 0 {
+			return nil
+		}
+		for _, d := range domains {
+			if !slices.Contains(a.AllowedDomains, d) && !slices.Contains(added, d) {
+				added = append(added, d)
+			}
+		}
+		if len(added) == 0 {
+			return nil
+		}
+		out, err = scanAudience(tx.QueryRow(ctx, `UPDATE audiences SET allowed_domains = allowed_domains::text[] || $2::text[]
+		  WHERE name = $1 RETURNING `+audienceCols, audience, added))
+		return err
+	})
+	if err != nil {
+		return Audience{}, nil, err
+	}
+	return out, added, nil
 }
 
 // SetOwnerSlug gives subject the owner slug slug (section 6.5), in place of

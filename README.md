@@ -110,20 +110,44 @@ repository; this example uses `~/linkchain-dev`.
    curl -i http://127.0.0.1:8080/readyz
    ```
 
-4. Give the first admin the role `linkchain.admin`. No admin exists yet,
-   so `grant-role` writes the role row directly in the database, with
-   `granted_by` "bootstrap". It reads the database URL from a file, which
-   can have the password. It refuses a subject or a role name that is not
-   valid.
+4. Make the first admin, in this order: allow the domain, sign in, give
+   the role.
 
-   ```sh
-   echo "$LINKCHAIN_DATABASE_URL" > ~/linkchain-dev/database-url
-   ./linkchain grant-role --database-url-file ~/linkchain-dev/database-url \
-     --subject user:<LinkKeys user ID>@<domain> --role linkchain.admin
-   ```
+   1. Allow the LinkKeys domain of the first admin in the audience
+      `linkchain`. Its `allowed_domains` is empty after the first start,
+      so nobody can sign in ("People of <domain> cannot sign in to
+      linkchain."), and no admin exists that could call `put-audience`.
+      `allow-domain` adds the domain directly in the database. It reads
+      the database URL from a file, which can have the password. It
+      refuses a domain that `put-audience` refuses (lowercase ASCII, no
+      trailing dot). A domain that the audience allows already stays as
+      it is; the command prints what changed.
 
-   A person's subject is `user:<LinkKeys user ID>@<domain>`; the log line
-   `"msg":"sign-in"` shows it in `sub` after a sign-in.
+      ```sh
+      echo "$LINKCHAIN_DATABASE_URL" > ~/linkchain-dev/database-url
+      ./linkchain allow-domain --database-url-file ~/linkchain-dev/database-url \
+        --audience linkchain --domain <domain>
+      ```
+
+      Or set `LINKCHAIN_BOOTSTRAP_DOMAINS` (comma-separated, for example
+      `example.local,corp.example`) before you start the server: at start,
+      linkchain adds those domains to the audience `linkchain` only while
+      its `allowed_domains` is empty, and logs `"msg":"bootstrap domains
+      added"`. When the audience allows a domain already, a start changes
+      nothing; use `put-audience` or `allow-domain` from then on.
+
+   2. Sign in as the first admin. The log line `"msg":"sign-in"` shows
+      the subject in `sub`: `user:<LinkKeys user ID>@<domain>`.
+
+   3. Give the first admin the role `linkchain.admin`. No admin exists
+      yet, so `grant-role` writes the role row directly in the database,
+      with `granted_by` "bootstrap". It refuses a subject or a role name
+      that is not valid.
+
+      ```sh
+      ./linkchain grant-role --database-url-file ~/linkchain-dev/database-url \
+        --subject user:<LinkKeys user ID>@<domain> --role linkchain.admin
+      ```
 
 A browser sign-in needs an https proxy at `LINKCHAIN_PUBLIC_URL` that
 forwards to the server. A CLI sign-in is not part of slice 1: a program

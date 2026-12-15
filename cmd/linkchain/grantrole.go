@@ -17,8 +17,8 @@ import (
 // bootstrapGrantor is the granted_by of a role that grant-role adds.
 const bootstrapGrantor = "bootstrap"
 
-// grantTimeout limits the whole grant-role: connect, migrations, and the
-// insert.
+// grantTimeout limits the whole grant-role or allow-domain: connect,
+// migrations, and the change.
 const grantTimeout = time.Minute
 
 // grantRole adds one role row directly in the database, with granted_by
@@ -50,20 +50,11 @@ func grantRole(args []string, stdout, stderr io.Writer) error {
 	if err := server.CheckRoleName(*role); err != nil {
 		return fmt.Errorf("grant-role: %w", err)
 	}
-	b, err := os.ReadFile(*urlFile)
-	if err != nil {
-		return fmt.Errorf("grant-role: database URL file: %w", err)
-	}
-	dbURL := strings.TrimSpace(string(b))
-	if dbURL == "" {
-		return fmt.Errorf("grant-role: the database URL file %s is empty", *urlFile)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), grantTimeout)
 	defer cancel()
-	// pgx leaves the password out of its errors.
-	db, err := store.Open(ctx, dbURL)
+	db, err := openURLFile(ctx, "grant-role", *urlFile)
 	if err != nil {
-		return fmt.Errorf("grant-role: database: %w", err)
+		return err
 	}
 	defer db.Close()
 	r, added, err := db.GrantRole(ctx, *subject, *role, bootstrapGrantor, time.Now().UnixMilli())
@@ -76,4 +67,25 @@ func grantRole(args []string, stdout, stderr io.Writer) error {
 	}
 	_, err = fmt.Fprintf(stdout, "granted the role %s to %s (granted_by %s)\n", r.Role, r.Subject, r.GrantedBy)
 	return err
+}
+
+// openURLFile opens the database of the database URL file path for the
+// command name, and applies the migrations, so a command works on a new
+// database too. The URL comes from a file, never from the command line or
+// the environment: it can have the password.
+func openURLFile(ctx context.Context, name, path string) (*store.DB, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: database URL file: %w", name, err)
+	}
+	dbURL := strings.TrimSpace(string(b))
+	if dbURL == "" {
+		return nil, fmt.Errorf("%s: the database URL file %s is empty", name, path)
+	}
+	// pgx leaves the password out of its errors.
+	db, err := store.Open(ctx, dbURL)
+	if err != nil {
+		return nil, fmt.Errorf("%s: database: %w", name, err)
+	}
+	return db, nil
 }
