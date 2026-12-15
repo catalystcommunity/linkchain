@@ -47,10 +47,13 @@ func principalFrom(ctx context.Context) (Principal, bool) {
 	return p, ok && p != nil
 }
 
-// Error is a service error. Code uses HTTP status values.
+// Error is a service error. Code uses HTTP status values. MissingScopes
+// lists the requested scopes that are not permitted (the missing_scopes of
+// the linkchain error shape); it is absent for other errors.
 type Error struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code          int      `json:"code"`
+	Message       string   `json:"message"`
+	MissingScopes []string `json:"missing_scopes,omitempty"`
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("rpc %d: %s", e.Code, e.Message) }

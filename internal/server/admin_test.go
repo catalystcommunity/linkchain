@@ -36,9 +36,12 @@ func (e env) admin(tok string) *api.AdminClient {
 
 // adminSetup is setup with the role rolekeeper in the role map of the
 // audience linkchain, and the roles of root and keeper.
-func adminSetup(t *testing.T) env {
+func adminSetup(t *testing.T) env { t.Helper(); return adminSetupWith(t, options{}) }
+
+// adminSetupWith is adminSetup with the options o.
+func adminSetupWith(t *testing.T, o options) env {
 	t.Helper()
-	e := setup(t)
+	e := setupWith(t, o)
 	ctx := context.Background()
 	if _, err := e.db.SetRoleScopes(ctx, server.Audience, "rolekeeper", []string{server.ScopeRoles}, "test", 1); err != nil {
 		t.Fatal(err)

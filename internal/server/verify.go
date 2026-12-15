@@ -100,25 +100,38 @@ func (s *Service) verify(ctx context.Context, raw string) (token.Claims, error) 
 	return c, nil
 }
 
-// peekAudience reads aud from a token before its signature is checked,
-// only to choose the keys; token.Verify checks aud again.
-func peekAudience(raw string) (string, error) {
+// peeked are claims read before the signature is checked.
+type peeked struct {
+	Aud any   `json:"aud"`
+	Exp int64 `json:"exp"`
+}
+
+// peekClaims reads the claims of a token without a check of its signature.
+func peekClaims(raw string) (peeked, error) {
+	var c peeked
 	if len(raw) > token.MaxLen {
-		return "", token.ErrTooLong
+		return c, token.ErrTooLong
 	}
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
-		return "", token.ErrMalformed
+		return c, token.ErrMalformed
 	}
 	b, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", token.ErrMalformed
-	}
-	var c struct {
-		Aud any `json:"aud"`
+		return c, token.ErrMalformed
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
-		return "", token.ErrMalformed
+		return c, token.ErrMalformed
+	}
+	return c, nil
+}
+
+// peekAudience reads aud from a token before its signature is checked,
+// only to choose the keys; token.Verify checks aud again.
+func peekAudience(raw string) (string, error) {
+	c, err := peekClaims(raw)
+	if err != nil {
+		return "", err
 	}
 	aud, ok := c.Aud.(string)
 	if !ok {

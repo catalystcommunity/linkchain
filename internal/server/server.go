@@ -3,7 +3,9 @@
 // who-am-i, and end-session, and the browser routes /login/start and
 // /login/callback. It is the port of the sign-in of Magi's identity
 // primitive. It also implements the AdminService operations of roles,
-// audiences, role maps, and owner slugs (admin.go, section 7.2).
+// audiences, role maps, and owner slugs (admin.go, section 7.2), and mint,
+// exchange, renewal, stop-subject, and start-subject (exchange.go, section
+// 5).
 //
 // The flow and its bindings (section 8.1):
 //
@@ -332,14 +334,15 @@ func (s *Service) pollResult(ctx context.Context, l store.Login, code *string) (
 		if err != nil {
 			return api.PollLoginResponse{}, true, err
 		}
-		sess, err := s.cfg.DB.GetSession(ctx, l.SID)
+		// The credential was signed by linkchain: its exp is the session end
+		// in whole seconds, or the strong cap.
+		pc, err := peekClaims(credential)
 		if err != nil {
 			return api.PollLoginResponse{}, true, err
 		}
 		s.log().Info("credential delivered", "sub", l.Subject, "client", l.Client, "sid", l.SID)
-		// The exp of the credential is the idle end in whole seconds.
 		return api.PollLoginResponse{Status: "complete", Credential: &credential, Subject: ptr(l.Subject),
-			ExpiresMs: ptr(uint64(sess.IdleEndMs / 1000 * 1000))}, true, nil
+			ExpiresMs: ptr(uint64(pc.Exp) * 1000)}, true, nil
 	}
 	if s.now().UnixMilli() >= l.ExpiresMs {
 		return api.PollLoginResponse{Status: "failed"}, true, nil
@@ -350,23 +353,31 @@ func (s *Service) pollResult(ctx context.Context, l store.Login, code *string) (
 // startSession makes the session of a person who signed in now, and the
 // credential of that session (sections 4.5 and 8.3): aud and client_id
 // linkchain, sid, and exp at the session end: the idle end, never after
-// the max end.
+// the max end. A person who can get a strong scope gets at most StrongTTL
+// (section 6.4).
 func (s *Service) startSession(ctx context.Context, subject, name string) (store.Session, string, error) {
 	now := s.now()
 	start := now.UnixMilli()
 	maxEnd := start + s.cfg.SessionMax.Milliseconds()
 	sess := store.Session{SID: "ses_" + randomToken(), Subject: subject, Name: name, StartedMs: start,
 		IdleEndMs: min(start+s.cfg.SessionIdle.Milliseconds(), maxEnd), MaxEndMs: maxEnd}
-	if err := s.cfg.DB.CreateSession(ctx, sess); err != nil {
-		return store.Session{}, "", err
-	}
-	c := token.Claims{Iss: s.cfg.PublicURL, Sub: subject, Aud: Audience, ClientID: Audience, Name: name, Sid: sess.SID,
-		Iat: now.Unix(), Exp: sess.IdleEndMs / 1000, Jti: randomJTI()}
-	credential, err := token.Issue(c, s.signing)
+	strong, err := s.canGetStrong(ctx, subject)
 	if err != nil {
 		return store.Session{}, "", err
 	}
-	s.log().Info("token issued", "sub", c.Sub, "aud", c.Aud, "jti", c.Jti, "exp", c.Exp, "alg", s.signing.Alg(), "kid", s.signing.KID())
+	if err := s.cfg.DB.CreateSession(ctx, sess); err != nil {
+		return store.Session{}, "", err
+	}
+	expMs := sess.IdleEndMs
+	if strong {
+		expMs = min(expMs, start+StrongTTL.Milliseconds())
+	}
+	c := token.Claims{Iss: s.cfg.PublicURL, Sub: subject, Aud: Audience, ClientID: Audience, Name: name, Sid: sess.SID,
+		Iat: now.Unix(), Exp: expMs / 1000, Jti: randomJTI()}
+	credential, err := s.issue(c, s.signing)
+	if err != nil {
+		return store.Session{}, "", err
+	}
 	return sess, credential, nil
 }
 
@@ -399,11 +410,6 @@ func (s *Service) EndSession(ctx context.Context, _ api.EndSessionRequest) (api.
 	}
 	s.log().Info("session ended", "sub", c.Sub, "sid", c.Sid)
 	return api.EndSessionResponse{}, nil
-}
-
-// Exchange is task 7 of the work plan (section 16).
-func (s *Service) Exchange(context.Context, api.ExchangeRequest) (api.ExchangeResponse, error) {
-	return api.ExchangeResponse{}, rpc.Errorf(501, "exchange is not implemented yet")
 }
 
 func ptr[T any](v T) *T { return &v }
