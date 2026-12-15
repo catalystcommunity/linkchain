@@ -249,6 +249,15 @@ func TestCheckFails(t *testing.T) {
 		{"test root", "main_test.go", failTest, "broken on purpose"},
 		{"test tools module", "tools/sub/main_test.go", failTest, "broken on purpose"},
 		{"generated code", "tools/gen-check.sh", genCheckFail, "generated code differs from the contract: api/types.gen.go"},
+		{"placeholder requirement of the root module", "tools/sub/go.mod",
+			"module example.local/sub\n\ngo 1.27.0\n\nrequire (\n\texample.local/root " + placeholderVersion + "\n)\n\nreplace example.local/root => ../..\n",
+			"FAIL: a go.mod requires a module of this repository at the placeholder version:\ntools/sub/go.mod: requires example.local/root " + placeholderVersion + "\n"},
+		{"placeholder requirement of a sub-module", "go.mod",
+			"module example.local/root\n\ngo 1.27.0\n\nrequire example.local/root/verify " + placeholderVersion + " // indirect\n",
+			"\ngo.mod: requires example.local/root/verify " + placeholderVersion + "\n"},
+		{"placeholder requirement message", "tools/sub/go.mod",
+			"module example.local/sub\n\ngo 1.27.0\n\nrequire example.local/root " + placeholderVersion + "\n\nreplace example.local/root => ../..\n",
+			"Require a published pseudo-version"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,6 +274,32 @@ func TestCheckFails(t *testing.T) {
 				t.Fatalf("output says the checks passed:\n%s", out)
 			}
 		})
+	}
+}
+
+// The placeholder version that Go writes for a module with no version. A
+// module outside the repository cannot get it.
+const placeholderVersion = "v0.0.0-00010101000000-000000000000"
+
+// check.sh passes a go.mod that requires a module of the repository at a
+// published pseudo-version, and does not take a comment, a module of
+// another path that starts with the root path, or a replace line for a
+// requirement at the placeholder version.
+func TestCheckModuleRequirements(t *testing.T) {
+	dir := repo(t)
+	writeFile(t, filepath.Join(dir, "other", "rootx", "go.mod"), "module example.local/rootx\n\ngo 1.27.0\n")
+	writeFile(t, filepath.Join(dir, "tools", "sub", "go.mod"), "module example.local/sub\n\ngo 1.27.0\n\n"+
+		"// example.local/root "+placeholderVersion+" in a comment\n"+
+		"require (\n\texample.local/root v0.0.0-20261215225709-0e428d1df678\n\texample.local/rootx "+placeholderVersion+"\n)\n\n"+
+		"replace (\n\texample.local/root => ../..\n\texample.local/rootx "+placeholderVersion+" => ../../other/rootx\n)\n")
+	code, out := check(t, dir)
+	if code != 0 {
+		t.Fatalf("exit %d, want 0:\n%s", code, out)
+	}
+	for _, want := range []string{"== gofmt\n== module requirements\n== go vet + go test: .\n", "ALL CHECKS PASSED"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output has no %q:\n%s", want, out)
+		}
 	}
 }
 

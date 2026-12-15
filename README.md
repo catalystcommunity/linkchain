@@ -32,7 +32,10 @@ The script does these checks:
    with `contracts/linkchain.csil`. Without csilgen 0.3.0 on `PATH` (or in
    `CSILGEN`), this check says "not checked" and continues.
 2. It finds Go files that `gofmt` would change.
-3. It runs `go vet ./...` and `go test -count=1 ./...` in the root module,
+3. It fails when a `go.mod` of the repository requires a module of this
+   repository at the placeholder version
+   `v0.0.0-00010101000000-000000000000` (see "Client modules").
+4. It runs `go vet ./...` and `go test -count=1 ./...` in the root module,
    in the client modules `verify/` and `tokensource/`, and in each module
    in `tools/`.
 
@@ -50,6 +53,19 @@ Two Go modules in this repository are for the programs that use linkchain
 - `github.com/catalystcommunity/linkchain/tokensource` holds a credential
   file, renews it, and gives audience tokens. It uses the generated client
   in `api/`.
+
+A module outside this repository ignores `replace`. So a sub-module of
+linkchain (for example `tokensource`) requires published pseudo-versions
+of the other modules of this repository, such as
+`github.com/catalystcommunity/linkchain v0.0.0-20261215225709-0e428d1df678`,
+and never the placeholder `v0.0.0-00010101000000-000000000000`: with it,
+`go get github.com/catalystcommunity/linkchain/tokensource` fails with
+`unknown revision 000000000000`. The `replace` lines stay, so builds
+inside the repository use the local paths. After a change to the root
+module (for example to `api/`) that a sub-module needs, raise the
+requirement of the sub-module to the pseudo-version of that change in a
+later commit, when the change is published. `tools/check.sh` fails on a
+placeholder requirement.
 
 ## Interop fixture
 
