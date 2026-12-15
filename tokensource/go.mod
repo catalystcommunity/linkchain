@@ -3,8 +3,8 @@ module github.com/catalystcommunity/linkchain/tokensource
 go 1.27.0
 
 require (
-	github.com/catalystcommunity/linkchain v0.0.0-00010101000000-000000000000
-	github.com/catalystcommunity/linkchain/verify v0.0.0-00010101000000-000000000000
+	github.com/catalystcommunity/linkchain v0.0.0-20261215225709-0e428d1df678
+	github.com/catalystcommunity/linkchain/verify v0.0.0-20261215225709-0e428d1df678
 )
 
 require (
@@ -16,8 +16,10 @@ require (
 	golang.org/x/text v0.29.0 // indirect
 )
 
-// The repository builds without a tag: the root module (package api) and
-// the verify module (in the tests) come from their local paths.
+// Inside the repository, the root module (package api) and the verify
+// module (in the tests) come from their local paths. A module outside the
+// repository ignores replace and uses the published pseudo-versions that
+// the require lines name (README, "Client modules").
 replace (
 	github.com/catalystcommunity/linkchain => ../
 	github.com/catalystcommunity/linkchain/verify => ../verify
