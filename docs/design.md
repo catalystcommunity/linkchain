@@ -648,10 +648,11 @@ audience itself, or a service with `linkchain:check` for that audience.
    role map.
 2. Magi modules move to Go 1.27. The verifiers of section 12.2 accept
    linkchain tokens and `magi1.` tokens.
-3. Run `linkchain import-magi --from <magi database URL>`. It copies
-   `identity_roles`, `identity_machines` (with stop times), and makes a
-   subject record for each service and machine. It copies no logins and
-   no sessions. It prints the row counts; they must be equal.
+3. Run `linkchain import-magi --from-url-file <file with the Magi
+   database URL>`. It copies `identity_roles`, `identity_machines` (with
+   stop times), and makes a subject record for each service and machine.
+   It copies no logins and no sessions. It prints the row counts; they
+   must be equal.
 4. Each current service token gets a role `svc.<name>`. Its role map in
    the audience `magi` is the scope list of the old token.
 5. Cutover day:
@@ -701,7 +702,8 @@ The AAD stays `<owner>\n<system>`.
 | `LINKCHAIN_SESSION_IDLE` | `24h` | idle end of a session |
 | `LINKCHAIN_SESSION_MAX` | `720h` | longest session |
 | `LINKCHAIN_TRUSTED_PROXIES` | empty | proxies whose `X-Forwarded-For` counts |
-| `LINKCHAIN_LEGACY_KEYS` | empty | slice 2 only (section 12.3) |
+| `LINKCHAIN_LEGACY_KEYS` | empty | slice 2 only (section 12.3): the path of Magi's public key file |
+| `LINKCHAIN_LEGACY_UNTIL` | empty | slice 2 only: the end of the legacy renewal (RFC 3339), required with `LINKCHAIN_LEGACY_KEYS` |
 | `LINKCHAIN_BOOTSTRAP_DOMAINS` | empty | comma-separated domains for `allowed_domains` of the audience `linkchain`, set at start only while it is empty |
 
 Migrations: ordered SQL files, embedded, with a table

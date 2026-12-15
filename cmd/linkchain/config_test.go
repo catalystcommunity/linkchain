@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -105,6 +108,41 @@ func TestLoadConfigAllVariables(t *testing.T) {
 	}
 }
 
+// writeLegacyKeys writes a key file of Magi (LINKCHAIN_LEGACY_KEYS) with
+// one Ed25519 key and gives its path.
+func writeLegacyKeys(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "magi-keys.json")
+	b := `{"issuer":"magi","kid":"magi-2026","public_key":"` + base64.StdEncoding.EncodeToString(pub) + `"}`
+	if err := os.WriteFile(path, []byte(b), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// LINKCHAIN_LEGACY_KEYS and LINKCHAIN_LEGACY_UNTIL give the legacy keys and
+// the end of the legacy renewal; with neither, there is no legacy renewal.
+func TestLoadConfigLegacy(t *testing.T) {
+	env := testConfig(t)
+	c, err := loadConfig(getenvOf(env))
+	if err != nil || len(c.signin.LegacyKeys) != 0 || !c.signin.LegacyUntil.IsZero() {
+		t.Fatalf("no legacy variables: %+v, %v", c.signin, err)
+	}
+	env["LINKCHAIN_LEGACY_KEYS"] = writeLegacyKeys(t)
+	env["LINKCHAIN_LEGACY_UNTIL"] = "2027-01-15T12:00:00+01:00"
+	if c, err = loadConfig(getenvOf(env)); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.signin.LegacyKeys) != 1 || c.signin.LegacyKeys[0].KID != "magi-2026" || c.signin.LegacyKeys[0].Issuer != "magi" ||
+		!c.signin.LegacyUntil.Equal(time.Date(2027, 1, 15, 11, 0, 0, 0, time.UTC)) {
+		t.Fatalf("legacy config: keys %+v, until %v", c.signin.LegacyKeys, c.signin.LegacyUntil)
+	}
+}
+
 func TestLoadConfigErrors(t *testing.T) {
 	for name, tc := range map[string]struct {
 		change func(env map[string]string)
@@ -155,6 +193,21 @@ func TestLoadConfigErrors(t *testing.T) {
 			`LINKCHAIN_BOOTSTRAP_DOMAINS: domain: "Corp.Example" is not a domain (lowercase ASCII, no trailing dot)`},
 		"bootstrap domain with a trailing dot": {func(env map[string]string) { env["LINKCHAIN_BOOTSTRAP_DOMAINS"] = "example.local." },
 			`LINKCHAIN_BOOTSTRAP_DOMAINS: domain: "example.local." is not a domain`},
+		"legacy keys with no end": {func(env map[string]string) { env["LINKCHAIN_LEGACY_KEYS"] = writeLegacyKeys(t) },
+			"LINKCHAIN_LEGACY_UNTIL is required with LINKCHAIN_LEGACY_KEYS"},
+		"legacy end with no keys": {func(env map[string]string) { env["LINKCHAIN_LEGACY_UNTIL"] = "2027-01-15T00:00:00Z" },
+			"LINKCHAIN_LEGACY_UNTIL is set, but LINKCHAIN_LEGACY_KEYS is not"},
+		"legacy end not RFC 3339": {func(env map[string]string) {
+			env["LINKCHAIN_LEGACY_KEYS"], env["LINKCHAIN_LEGACY_UNTIL"] = writeLegacyKeys(t), "2027-01-15"
+		}, `LINKCHAIN_LEGACY_UNTIL: "2027-01-15" is not an RFC 3339 time`},
+		"missing legacy key file": {func(env map[string]string) {
+			env["LINKCHAIN_LEGACY_KEYS"], env["LINKCHAIN_LEGACY_UNTIL"] = filepath.Join(t.TempDir(), "nope.json"), "2027-01-15T00:00:00Z"
+		}, "LINKCHAIN_LEGACY_KEYS: open "},
+		"bad legacy key file": {func(env map[string]string) {
+			path := filepath.Join(t.TempDir(), "magi.json")
+			os.WriteFile(path, []byte(`{"issuer":"magi","kid":"k1","public_key":"AAAA"}`), 0o600)
+			env["LINKCHAIN_LEGACY_KEYS"], env["LINKCHAIN_LEGACY_UNTIL"] = path, "2027-01-15T00:00:00Z"
+		}, `magi.json: key "k1": public_key is not the base64 of 32 Ed25519 bytes`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := testConfig(t)

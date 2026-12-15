@@ -183,6 +183,75 @@ A browser sign-in needs an https proxy at `LINKCHAIN_PUBLIC_URL` that
 forwards to the server. A CLI sign-in is not part of slice 1: a program
 signs in with `begin-login` and `poll-login` (design section 8).
 
+## Move from Magi (slice 2)
+
+The cutover follows design section 12.3, in this order. For the commands
+in a Kubernetes pod, see [deploy/README.md](deploy/README.md#the-cutover-from-magi).
+
+1. linkchain runs (slice 1) with the audience `magi` and its role map
+   (`put-audience`, `set-role-scopes`).
+2. The verifiers of Magi (design section 12.2) accept linkchain tokens and
+   `magi1.` tokens. This is a change in Magi.
+3. Import the roles and machines of Magi. Put the URL of Magi's database
+   `identity` in a file (a user that can only read is best);
+   `import-magi` reads it in one read-only transaction and never changes
+   Magi.
+
+   ```sh
+   echo 'postgres://magi_ro@magi-db.example.local:5432/identity?sslmode=require' > ~/linkchain-dev/magi-url
+   ./linkchain import-magi --from-url-file ~/linkchain-dev/magi-url \
+     --database-url-file ~/linkchain-dev/database-url
+   ```
+
+   Without `--database-url-file`, it writes to `LINKCHAIN_DATABASE_URL`.
+   It copies `identity_roles` into the roles (a `granted_by` that is not a
+   subject gets the prefix `magi:`), makes a machine record for each row
+   of `identity_machines` (a `not_before_ms` above 0 becomes the stop
+   time) and a service record for each `service:` subject with a role. It
+   copies no logins, sessions, grants, or credentials. Before it writes, it
+   refuses the whole import when a role name or subject is not valid in
+   linkchain, and lists each such row. It writes in one transaction and
+   prints the rows read and written of each table; when they are not equal
+   (a row of linkchain differs from Magi), it rolls back and exits with
+   status 1. A second run changes nothing and prints `nothing changed`.
+4. Give each current service token a role `svc.<name>`
+   (`set-subject-roles`), and map the role in the audience `magi` to the
+   scopes of the old token (`set-role-scopes`).
+5. Cutover day:
+   - `mint` a new credential for each `service:` subject.
+   - People sign in again.
+   - Magi stops issuing `magi1.` tokens.
+   - Turn on the legacy renewal: set `LINKCHAIN_LEGACY_KEYS` to the path
+     of Magi's public key file, and `LINKCHAIN_LEGACY_UNTIL` to the cutover
+     time plus 31 days (RFC 3339), then restart linkchain. The key file is
+     one JSON object or a list of them:
+
+     ```json
+     {"issuer": "magi", "kid": "REPLACE-WITH-THE-KID", "public_key": "REPLACE-WITH-THE-BASE64-OF-32-ED25519-BYTES"}
+     ```
+
+     ```sh
+     export LINKCHAIN_LEGACY_KEYS=~/linkchain-dev/magi-keys.json
+     export LINKCHAIN_LEGACY_UNTIL=2027-01-15T12:00:00Z
+     ./linkchain
+     ```
+
+     Until then, the renewal (`exchange` with the audience `linkchain`)
+     also takes the `magi1.` token of a `runner:` or `inference:` machine
+     that `import-magi` made, and gives a linkchain machine credential of
+     30 days. The token must have a kid of the key file and its issuer, a
+     good Ed25519 signature, a future `exp`, and an `iat` not before the
+     stop time of the subject. Each such renewal logs
+     `"msg":"legacy renewal"` with the subject. A `magi1.` token never
+     exchanges for another audience and is never a bearer token. After
+     `LINKCHAIN_LEGACY_UNTIL`, linkchain refuses it.
+6. After 31 days: remove `LINKCHAIN_LEGACY_KEYS` and
+   `LINKCHAIN_LEGACY_UNTIL`, remove `magi1.` from all verifiers, and remove
+   the identity parts of Magi (design section 12.3, step 6).
+
+Rollback before step 6: send the routes back to the identity pod of Magi;
+`import-magi` did not change its database.
+
 ## Image and deploy
 
 `docker build -t linkchain .` builds the image: a static binary

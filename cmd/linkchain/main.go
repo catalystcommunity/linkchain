@@ -15,6 +15,10 @@
 // first admin can sign in before any admin can call put-audience.
 // LINKCHAIN_BOOTSTRAP_DOMAINS does the same for the audience linkchain at
 // start, only while its allowed_domains is empty.
+// "linkchain import-magi --from-url-file FILE [--database-url-file FILE]"
+// copies the roles and machines of Magi's identity database (section 12.3,
+// step 3). With LINKCHAIN_LEGACY_KEYS and LINKCHAIN_LEGACY_UNTIL, a renewal
+// also takes a magi1. token of an imported machine (step 5).
 package main
 
 import (
@@ -123,7 +127,39 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if c.bootstrapDomains, err = parseDomains(getenv("LINKCHAIN_BOOTSTRAP_DOMAINS")); err != nil {
 		return c, fmt.Errorf("LINKCHAIN_BOOTSTRAP_DOMAINS: %w", err)
 	}
+	if c.signin.LegacyKeys, c.signin.LegacyUntil, err = loadLegacy(getenv("LINKCHAIN_LEGACY_KEYS"), getenv("LINKCHAIN_LEGACY_UNTIL")); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+// loadLegacy reads LINKCHAIN_LEGACY_KEYS (the path of Magi's public key
+// file; empty: no legacy renewal) and LINKCHAIN_LEGACY_UNTIL (RFC 3339, the
+// end of the legacy renewal; required with the keys) of section 12.3,
+// step 5.
+func loadLegacy(path, until string) ([]server.LegacyKey, time.Time, error) {
+	if path == "" {
+		if until != "" {
+			return nil, time.Time{}, errors.New("LINKCHAIN_LEGACY_UNTIL is set, but LINKCHAIN_LEGACY_KEYS is not")
+		}
+		return nil, time.Time{}, nil
+	}
+	if until == "" {
+		return nil, time.Time{}, errors.New("LINKCHAIN_LEGACY_UNTIL is required with LINKCHAIN_LEGACY_KEYS: the legacy renewal must end")
+	}
+	end, err := time.Parse(time.RFC3339, until)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("LINKCHAIN_LEGACY_UNTIL: %q is not an RFC 3339 time", until)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("LINKCHAIN_LEGACY_KEYS: %w", err)
+	}
+	keys, err := server.ParseLegacyKeys(b)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("LINKCHAIN_LEGACY_KEYS: %s: %w", path, err)
+	}
+	return keys, end, nil
 }
 
 // parseDomains reads a comma-separated list of domains, each by the rule of
@@ -281,6 +317,9 @@ func runOn(ctx context.Context, l net.Listener, cfg config, log *slog.Logger) er
 	if err != nil {
 		l.Close()
 		return err
+	}
+	if len(sc.LegacyKeys) > 0 {
+		log.Info("legacy renewal of magi1. tokens on", "keys", len(sc.LegacyKeys), "until", sc.LegacyUntil.UTC().Format(time.RFC3339))
 	}
 	return serve(ctx, l, log, newHandler(svc.Handler(), readiness(db, svc.KeysLoaded)))
 }
