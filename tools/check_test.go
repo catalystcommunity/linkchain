@@ -161,11 +161,20 @@ func ciJob(t *testing.T) map[string]string {
 
 func TestCIJob(t *testing.T) {
 	job := ciJob(t)
-	if job["name"] != "Reactorcide Checks" {
-		t.Fatalf("name = %q, want %q", job["name"], "Reactorcide Checks")
+	if job["name"] != "linkchain-checks" {
+		t.Fatalf("name = %q, want %q", job["name"], "linkchain-checks")
 	}
 	if job["image"] != "golang:1.27-bookworm" {
 		t.Fatalf("image = %q, want golang:1.27-bookworm", job["image"])
+	}
+	if job["branches"] != "[main]" {
+		t.Fatalf("branches = %q, want [main]", job["branches"])
+	}
+	if job["priority"] != "10" {
+		t.Fatalf("priority = %q, want 10", job["priority"])
+	}
+	if job["user"] != "host" {
+		t.Fatalf("run_local user = %q, want host", job["user"])
 	}
 }
 
