@@ -34,11 +34,17 @@ pg_bin() {
   fi
 }
 
+# apt_get runs apt-get, with sudo when the caller is not root. The sudo
+# rule of the user runner allows apt-get but no environment variables:
+# "sudo DEBIAN_FRONTEND=... apt-get" fails with "sudo: sorry, you are not
+# allowed to set the following environment variables". Thus only the root
+# case sets DEBIAN_FRONTEND. In both cases stdin is /dev/null, so debconf
+# cannot ask questions.
 apt_get() {
   if [[ $uid == 0 ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get "$@" </dev/null
   else
-    sudo DEBIAN_FRONTEND=noninteractive apt-get "$@" </dev/null
+    sudo apt-get "$@" </dev/null
   fi
 }
 

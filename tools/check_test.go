@@ -496,8 +496,12 @@ func newCIEnv(t *testing.T, home string) *ciEnv {
 		runnerHome: filepath.Join(t.TempDir(), "runner"), jobDir: t.TempDir(), code: t.TempDir()}
 	e.log = filepath.Join(e.state, "log")
 	stubs := map[string]string{
-		"id":   "if [ $# = 1 ] && [ \"$1\" = -u ]; then echo \"$FAKE_UID\"; else exec " + strconv.Quote(realID) + " \"$@\"; fi\n",
-		"sudo": "echo \"sudo $*\" >>\"$CI_LOG\"\nexec env \"$@\"\n",
+		"id": "if [ $# = 1 ] && [ \"$1\" = -u ]; then echo \"$FAKE_UID\"; else exec " + strconv.Quote(realID) + " \"$@\"; fi\n",
+		// As the sudo rule of the user runner: it refuses to set environment
+		// variables, and it does not pass DEBIAN_FRONTEND on.
+		"sudo": "echo \"sudo $*\" >>\"$CI_LOG\"\n" +
+			"case \"$1\" in *=*) echo \"sudo: sorry, you are not allowed to set the following environment variables: ${1%%=*}\" >&2; exit 1 ;; esac\n" +
+			"exec env -u DEBIAN_FRONTEND \"$@\"\n",
 		"apt-get": "echo \"apt-get $* (DEBIAN_FRONTEND=$DEBIAN_FRONTEND)\" >>\"$CI_LOG\"\n" +
 			"case \" $* \" in *\" install \"*\" postgresql \"*) ;; *) exit 0 ;; esac\n" +
 			"[ -z \"$FAKE_APT_EMPTY\" ] || exit 0\n" +
@@ -583,11 +587,11 @@ func TestCIChecksScript(t *testing.T) {
 	}{
 		{"user, no PostgreSQL", "1000", false, nil, "17", false,
 			[]string{
-				"sudo DEBIAN_FRONTEND=noninteractive apt-get -q update\napt-get -q update (DEBIAN_FRONTEND=noninteractive)\n",
-				"sudo DEBIAN_FRONTEND=noninteractive apt-get -q -y install --no-install-recommends postgresql\n" +
-					"apt-get -q -y install --no-install-recommends postgresql (DEBIAN_FRONTEND=noninteractive)\n",
+				"sudo apt-get -q update\napt-get -q update (DEBIAN_FRONTEND=)\n",
+				"sudo apt-get -q -y install --no-install-recommends postgresql\n" +
+					"apt-get -q -y install --no-install-recommends postgresql (DEBIAN_FRONTEND=)\n",
 			},
-			[]string{"useradd", "chown", "runuser"}},
+			[]string{"useradd", "chown", "runuser", "DEBIAN_FRONTEND=noninteractive"}},
 		{"user, PostgreSQL installed", "1000", false, []string{"9.6", "18", "15"}, "18", false,
 			nil, []string{"apt-get", "sudo", "useradd", "chown", "runuser"}},
 		{"root, no runner, no PostgreSQL", "0", false, nil, "17", true,

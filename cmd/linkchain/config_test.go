@@ -101,7 +101,15 @@ func TestLoadConfigAllVariables(t *testing.T) {
 	}
 	wantProxies := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.7/32"),
 		netip.MustParsePrefix("fd00::/8"), netip.MustParsePrefix("198.51.100.1/32")}
-	if c.listen != "127.0.0.1:9999" || len(c.signin.Keys) != 2 || c.signin.SigningKIDs["nats"] != ed.KID() || c.signin.Keys[1].Audience() != "nats" ||
+	// The keys are in the order of their file names, and the name of the
+	// ML-DSA key file is its random KID: find the nats key by its KID.
+	natsAudience := ""
+	for _, k := range c.signin.Keys {
+		if k.KID() == ed.KID() {
+			natsAudience = k.Audience()
+		}
+	}
+	if c.listen != "127.0.0.1:9999" || len(c.signin.Keys) != 2 || c.signin.SigningKIDs["nats"] != ed.KID() || natsAudience != "nats" ||
 		c.signin.SessionIdle != 2*time.Hour || c.signin.SessionMax != 48*time.Hour || !reflect.DeepEqual(c.signin.TrustedProxies, wantProxies) ||
 		!reflect.DeepEqual(c.bootstrapDomains, []string{"example.local", "corp.example"}) {
 		t.Fatalf("config = %+v", c)
