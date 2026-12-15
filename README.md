@@ -51,6 +51,36 @@ Two Go modules in this repository are for the programs that use linkchain
   file, renews it, and gives audience tokens. It uses the generated client
   in `api/`.
 
+## Interop fixture
+
+`testdata/interop/tokens.json` has tokens that linkchain's token package
+(`internal/token`) signs, for the test suites of verifiers in other
+languages. It has the `issuer` (`https://linkchain.example.local`), a
+`jwks` with the public keys (one ML-DSA-44 key and one EdDSA key bound to
+the audience `release`), and these `tokens`:
+
+| Token | What it is | A verifier must |
+| --- | --- | --- |
+| `valid` | aud `magi`, ML-DSA-44, scope `release:read release:operate` | accept it for `magi` |
+| `no_scope` | aud `magi`, ML-DSA-44, no scope | accept it for `magi`, with no scopes |
+| `eddsa_release` | aud `release`, EdDSA, scope `release:read` | accept it for `release` |
+| `expired` | aud `magi`, exp 1797303600 (iat + 1 h) | refuse it: expired |
+| `wrong_audience` | aud `other` | refuse it for `magi`: wrong audience |
+| `wrong_issuer` | iss `https://evil.example.local` | refuse it: wrong issuer |
+| `other_key` | aud `magi`, signed with an ML-DSA-44 key that is not in `jwks` | refuse it: unknown kid |
+| `eddsa_wrong_audience` | aud `magi`, signed with the `release` EdDSA key | refuse it for `release`: wrong audience |
+
+The tokens other than `expired` have iat 1797300000 and exp 4102444800
+(2100-01-01). To use the file in another language, serve `jwks` as the
+JWK set of the audience (or load it as the key set), make a verifier for
+`issuer` and the audience `magi` (ML-DSA-44) or `release` (EdDSA), set its
+clock to 1797400000, and check that it accepts and refuses each token as
+the table says. `verify/interop_test.go` does this with the Go module
+`verify`.
+
+`tools/gen-fixture.sh` writes the file again with `cmd/fixture`. The keys
+are new on each run, so the file changes only when someone runs the script.
+
 ## Keys
 
 `linkchain keygen --alg ML-DSA-44 --out FILE` writes an ML-DSA-44 key, which
