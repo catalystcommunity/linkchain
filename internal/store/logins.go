@@ -1,0 +1,130 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Login statuses.
+const (
+	LoginPending    = "pending"    // created; start link not used
+	LoginStarted    = "started"    // browser bound by its cookie; at LinkKeys
+	LoginCompleting = "completing" // callback taken; checks run
+	LoginComplete   = "complete"   // verified; credential not yet taken
+	LoginDelivered  = "delivered"  // credential taken by the poller
+	LoginFailed     = "failed"
+)
+
+// Hash gives the stored form of a secret: hex SHA-256. linkchain keeps only
+// hashes of login_id, the start token, lk_state, the cookie, and the poll
+// code (section 8.1).
+func Hash(secret string) string {
+	s := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(s[:])
+}
+
+// Login is a pending sign-in. An empty hash or subject is not set yet. The
+// credential is not part of it: only TakeCredential gives it, one time.
+type Login struct {
+	LoginHash  string
+	StartHash  string
+	StateHash  string // lk_state
+	CookieHash string
+	CodeHash   string // the one-time code of poll-login
+	Client     string // an audience name
+	ReturnURL  string
+	Status     string
+	Subject    string
+	CreatedMs  int64
+	ExpiresMs  int64
+}
+
+// LoginChange gives the fields that MarkLogin sets. An empty field does not
+// change.
+type LoginChange struct {
+	StateHash  string
+	CookieHash string
+	CodeHash   string
+	Subject    string
+	Credential string
+}
+
+const loginCols = `login_hash, start_hash, COALESCE(state_hash, ''), COALESCE(cookie_hash, ''),
+  COALESCE(code_hash, ''), client, return_url, status, COALESCE(subject, ''), created_ms, expires_ms`
+
+func scanLogin(row pgx.Row) (Login, error) {
+	var l Login
+	err := row.Scan(&l.LoginHash, &l.StartHash, &l.StateHash, &l.CookieHash, &l.CodeHash,
+		&l.Client, &l.ReturnURL, &l.Status, &l.Subject, &l.CreatedMs, &l.ExpiresMs)
+	return l, notFound(err)
+}
+
+// CreateLogin inserts l. Its empty hashes and subject are stored as not
+// set. A hash that exists gives ErrConflict.
+func (db *DB) CreateLogin(ctx context.Context, l Login) error {
+	_, err := db.pool.Exec(ctx, `INSERT INTO logins (login_hash, start_hash, state_hash, cookie_hash, code_hash,
+	  client, return_url, status, subject, created_ms, expires_ms)
+	  VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), $6, $7, $8, NULLIF($9, ''), $10, $11)`,
+		l.LoginHash, l.StartHash, l.StateHash, l.CookieHash, l.CodeHash,
+		l.Client, l.ReturnURL, l.Status, l.Subject, l.CreatedMs, l.ExpiresMs)
+	return conflict(err)
+}
+
+func (db *DB) loginBy(ctx context.Context, col, hash string) (Login, error) {
+	return scanLogin(db.pool.QueryRow(ctx, `SELECT `+loginCols+` FROM logins WHERE `+col+` = $1`, hash))
+}
+
+// LoginByID gives the login whose login_id has the hash h.
+func (db *DB) LoginByID(ctx context.Context, h string) (Login, error) {
+	return db.loginBy(ctx, "login_hash", h)
+}
+
+// LoginByStart gives the login whose start token has the hash h.
+func (db *DB) LoginByStart(ctx context.Context, h string) (Login, error) {
+	return db.loginBy(ctx, "start_hash", h)
+}
+
+// LoginByState gives the login whose lk_state has the hash h.
+func (db *DB) LoginByState(ctx context.Context, h string) (Login, error) {
+	return db.loginBy(ctx, "state_hash", h)
+}
+
+// LoginByCookie gives the login whose browser cookie has the hash h.
+func (db *DB) LoginByCookie(ctx context.Context, h string) (Login, error) {
+	return db.loginBy(ctx, "cookie_hash", h)
+}
+
+// MarkLogin moves the login loginHash from the status from to the status
+// to, and sets the non-empty fields of c. It succeeds one time for each
+// from: a login in another status gives ErrNotFound. A hash that another
+// login has gives ErrConflict. It gives the login after the change.
+func (db *DB) MarkLogin(ctx context.Context, loginHash, from, to string, c LoginChange) (Login, error) {
+	l, err := scanLogin(db.pool.QueryRow(ctx, `UPDATE logins SET status = $3,
+	  state_hash = COALESCE(NULLIF($4, ''), state_hash),
+	  cookie_hash = COALESCE(NULLIF($5, ''), cookie_hash),
+	  code_hash = COALESCE(NULLIF($6, ''), code_hash),
+	  subject = COALESCE(NULLIF($7, ''), subject),
+	  credential = COALESCE(NULLIF($8, ''), credential)
+	  WHERE login_hash = $1 AND status = $2
+	  RETURNING `+loginCols, loginHash, from, to, c.StateHash, c.CookieHash, c.CodeHash, c.Subject, c.Credential))
+	return l, conflict(err)
+}
+
+// TakeCredential gives the credential of the complete login loginHash when
+// codeHash is the hash of its poll code, and moves the login to delivered.
+// The credential leaves the database. A second take, a wrong code, or a
+// login that is not complete gives ErrNotFound.
+func (db *DB) TakeCredential(ctx context.Context, loginHash, codeHash string) (string, error) {
+	var credential string
+	err := db.pool.QueryRow(ctx, `WITH taken AS (
+	    SELECT login_hash, credential FROM logins
+	    WHERE login_hash = $1 AND status = $3 AND code_hash = $2 AND credential IS NOT NULL
+	    FOR UPDATE)
+	  UPDATE logins l SET status = $4, credential = NULL FROM taken
+	  WHERE l.login_hash = taken.login_hash AND l.status = $3 AND l.credential IS NOT NULL
+	  RETURNING taken.credential`, loginHash, codeHash, LoginComplete, LoginDelivered).Scan(&credential)
+	return credential, notFound(err)
+}

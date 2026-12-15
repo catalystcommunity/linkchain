@@ -18,6 +18,14 @@ tools/check.sh
 
 The script does these checks:
 
+0. It chooses the database of the database tests (package
+   `internal/store`). They use `LINKCHAIN_TEST_DATABASE_URL` and skip
+   without it. When the variable is not set and `TEST_DB=1` is set, or
+   `initdb` and `pg_ctl` (PostgreSQL 18) are on `PATH`, the script runs
+   all checks inside `tools/test-db.sh`. That script starts a throwaway
+   PostgreSQL on 127.0.0.1 and sets the variable. With `TEST_DB=1`, a
+   PostgreSQL that does not start fails the check; otherwise the tests run
+   without a database.
 1. It runs `tools/gen-check.sh`: the generated code in `api/` must agree
    with `contracts/linkchain.csil`. Without csilgen 0.3.0 on `PATH` (or in
    `CSILGEN`), this check says "not checked" and continues.
