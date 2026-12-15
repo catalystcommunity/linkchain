@@ -1,10 +1,14 @@
 #!/bin/sh
-# Repository checks: gofmt, go vet, and go test for the root module and for
-# each module in tools/. Exits 0 only when all checks pass.
+# Repository checks: the generated code (tools/gen-check.sh), gofmt, go vet,
+# and go test for the root module and for each module in tools/. Exits 0
+# only when all checks pass.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+
+echo "== generated code"
+sh tools/gen-check.sh
 
 echo "== gofmt"
 unformatted=$(gofmt -l .)
