@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 )
 
 // The algorithms of section 4.2. Each audience has exactly one.
@@ -18,12 +19,22 @@ const (
 	EdDSA   = "EdDSA"
 )
 
+// AudienceMember is the JWK member of an EdDSA key file that names the one
+// audience that the key signs for (section 4.3). It is not a member of the
+// thumbprint, so it does not change the kid.
+const AudienceMember = "linkchain_aud"
+
+// audienceRE is the grammar of an audience name (section 6.2).
+var audienceRE = regexp.MustCompile(`^[a-z0-9.-]{1,64}$`)
+
 // Key is a signing key (with its private part) or a verification key (only
 // the public part) of one algorithm. Its kid is the RFC 7638 thumbprint of
-// its JWK.
+// its JWK. An EdDSA key of a key file also has the audience that it signs
+// for.
 type Key struct {
 	alg      string
 	kid      string
+	aud      string // EdDSA only: the audience of the key (linkchain_aud)
 	mldsaPub *mldsa.PublicKey
 	mldsaKey *mldsa.PrivateKey // nil in a public key
 	edPub    ed25519.PublicKey
@@ -36,9 +47,29 @@ func (k *Key) Alg() string { return k.alg }
 // KID is the key ID: the RFC 7638 thumbprint of the JWK.
 func (k *Key) KID() string { return k.kid }
 
-// Public gives the key without its private part.
+// Audience is the audience that an EdDSA key signs for (its member
+// linkchain_aud), or "" when it has none. An ML-DSA key has none: it signs
+// for all ML-DSA audiences.
+func (k *Key) Audience() string { return k.aud }
+
+// ForAudience gives the EdDSA key bound to the audience aud: a copy of k
+// whose key file has the member linkchain_aud. An ML-DSA key has no
+// audience.
+func (k *Key) ForAudience(aud string) (*Key, error) {
+	if k.alg != EdDSA {
+		return nil, fmt.Errorf("token: a %s key signs for all %s audiences; only an %s key has an audience", k.alg, k.alg, EdDSA)
+	}
+	if !audienceRE.MatchString(aud) {
+		return nil, fmt.Errorf("token: audience %q is not 1 to 64 characters of a-z 0-9 . -", aud)
+	}
+	c := *k
+	c.aud = aud
+	return &c, nil
+}
+
+// Public gives the key without its private part. It keeps the audience.
 func (k *Key) Public() *Key {
-	return &Key{alg: k.alg, kid: k.kid, mldsaPub: k.mldsaPub, edPub: k.edPub}
+	return &Key{alg: k.alg, kid: k.kid, aud: k.aud, mldsaPub: k.mldsaPub, edPub: k.edPub}
 }
 
 func (k *Key) private() bool { return k.mldsaKey != nil || k.edKey != nil }
@@ -103,11 +134,34 @@ type jwk struct {
 	X    string `json:"x,omitempty"`
 	D    string `json:"d,omitempty"`
 	Kid  string `json:"kid"`
+	Use  string `json:"use,omitempty"`
+	Aud  string `json:"linkchain_aud,omitempty"`
 }
 
-// MarshalJWK gives the JWK of the key, with its private part if it has one.
+// MarshalJWK gives the JWK of the key, with its private part if it has one,
+// and with linkchain_aud when it has an audience.
 func (k *Key) MarshalJWK() ([]byte, error) {
-	j := jwk{Alg: k.alg, Kid: k.kid}
+	j, err := k.jwk()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(j)
+}
+
+// PublicJWK gives the JWK of the key for a JWKS (section 4.3): only the
+// public members, with alg, kid, and use "sig". It never has the private
+// part or linkchain_aud.
+func (k *Key) PublicJWK() (json.RawMessage, error) {
+	j, err := k.Public().jwk()
+	if err != nil {
+		return nil, err
+	}
+	j.Aud, j.Use = "", "sig"
+	return json.Marshal(j)
+}
+
+func (k *Key) jwk() (jwk, error) {
+	j := jwk{Alg: k.alg, Kid: k.kid, Aud: k.aud}
 	switch k.alg {
 	case MLDSA44:
 		j.Kty, j.Pub = "AKP", base64.RawURLEncoding.EncodeToString(k.mldsaPub.Bytes())
@@ -120,14 +174,16 @@ func (k *Key) MarshalJWK() ([]byte, error) {
 			j.D = base64.RawURLEncoding.EncodeToString(k.edKey.Seed())
 		}
 	default:
-		return nil, fmt.Errorf("token: key has no algorithm")
+		return jwk{}, fmt.Errorf("token: key has no algorithm")
 	}
-	return json.Marshal(j)
+	return j, nil
 }
 
 // ParseJWK reads one JWK: AKP with alg ML-DSA-44, or OKP with crv Ed25519
 // and alg EdDSA. The private part (priv or d) is optional; when it is there
-// it must give the public part. The kid must be the thumbprint.
+// it must give the public part. The kid must be the thumbprint. An OKP key
+// can have linkchain_aud, an audience name; an AKP key cannot. use, when it
+// is there, must be "sig".
 func ParseJWK(data []byte) (*Key, error) {
 	var j jwk
 	if err := json.Unmarshal(data, &j); err != nil {
@@ -138,6 +194,9 @@ func ParseJWK(data []byte) (*Key, error) {
 	case j.Kty == "AKP" && j.Alg == MLDSA44:
 		if j.Crv != "" || j.X != "" || j.D != "" {
 			return nil, errors.New("token: JWK: AKP key with OKP members")
+		}
+		if j.Aud != "" {
+			return nil, fmt.Errorf("token: JWK: an %s key signs for all %s audiences; it has no %s", MLDSA44, MLDSA44, AudienceMember)
 		}
 		pubBytes, err := strictB64(j.Pub)
 		if err != nil {
@@ -181,8 +240,17 @@ func ParseJWK(data []byte) (*Key, error) {
 			}
 		}
 		k = newEdKey(ed25519.PublicKey(x), sk)
+		if j.Aud != "" {
+			if !audienceRE.MatchString(j.Aud) {
+				return nil, fmt.Errorf("token: JWK: %s %q is not 1 to 64 characters of a-z 0-9 . -", AudienceMember, j.Aud)
+			}
+			k.aud = j.Aud
+		}
 	default:
 		return nil, fmt.Errorf("token: JWK: unsupported key kty=%q crv=%q alg=%q", j.Kty, j.Crv, j.Alg)
+	}
+	if j.Use != "" && j.Use != "sig" {
+		return nil, fmt.Errorf("token: JWK: use %q is not sig", j.Use)
 	}
 	if j.Kid != k.kid {
 		return nil, fmt.Errorf("token: JWK: kid %q is not the thumbprint %q", j.Kid, k.kid)
@@ -190,7 +258,12 @@ func ParseJWK(data []byte) (*Key, error) {
 	return k, nil
 }
 
-// LoadKeyFile reads a key file: one JWK (section 4.3).
+// ErrNoAudience is the error of an EdDSA key file with no linkchain_aud.
+var ErrNoAudience = errors.New("token: an " + EdDSA + " key file needs the member " + AudienceMember +
+	": the audience that the key signs for (linkchain keygen --alg " + EdDSA + " --aud AUDIENCE)")
+
+// LoadKeyFile reads a key file: one JWK (section 4.3). An EdDSA key file
+// must have linkchain_aud: each EdDSA key signs for exactly one audience.
 func LoadKeyFile(path string) (*Key, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -200,12 +273,19 @@ func LoadKeyFile(path string) (*Key, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if k.alg == EdDSA && k.aud == "" {
+		return nil, fmt.Errorf("%s: %w", path, ErrNoAudience)
+	}
 	return k, nil
 }
 
 // WriteKeyFile writes the JWK of the key, with its private part, to a new
-// file of mode 600. It refuses to replace a file that exists.
+// file of mode 600. It refuses to replace a file that exists, and an EdDSA
+// key with no audience (LoadKeyFile would refuse the file).
 func WriteKeyFile(path string, k *Key) (err error) {
+	if k.alg == EdDSA && k.aud == "" {
+		return ErrNoAudience
+	}
 	data, err := k.MarshalJWK()
 	if err != nil {
 		return err

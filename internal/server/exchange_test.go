@@ -750,18 +750,24 @@ func TestOwnerTemplates(t *testing.T) {
 	}
 }
 
+// newEdKey gives a new EdDSA key of the audience aud.
+func newEdKey(t *testing.T, aud string) *token.Key {
+	t.Helper()
+	k, err := token.GenerateKey(token.EdDSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k, err = k.ForAudience(aud); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
 // An EdDSA audience gets an EdDSA token, signed with the key that
 // LINKCHAIN_SIGNING_KIDS names for it; it verifies with that key only. An
 // EdDSA audience with no key is a 500 with a log line.
 func TestEdDSAAudience(t *testing.T) {
-	edKey, err := token.GenerateKey(token.EdDSA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherEd, err := token.GenerateKey(token.EdDSA)
-	if err != nil {
-		t.Fatal(err)
-	}
+	edKey, otherEd := newEdKey(t, "third"), newEdKey(t, "fourth")
 	e := exchangeSetupWith(t, options{keys: []*token.Key{edKey, otherEd}, kids: map[string]string{"third": edKey.KID(), "fourth": otherEd.KID()}})
 	ctx := context.Background()
 	for _, name := range []string{"third", "fourth", "nokey"} {

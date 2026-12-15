@@ -1,6 +1,7 @@
 #!/bin/sh
 # Repository checks: the generated code (tools/gen-check.sh), gofmt, go vet,
-# and go test for the root module and for each module in tools/, with a
+# and go test for the root module, the modules verify/ and tokensource/, and
+# each module in tools/, with a
 # throwaway PostgreSQL for the database tests when it can start one. Exits
 # 0 only when all checks pass.
 set -eu
@@ -42,8 +43,14 @@ if [ -n "$unformatted" ]; then
 	exit 1
 fi
 
-# The root module first, then each module in tools/.
+# The root module first, then the client modules verify/ and tokensource/
+# (docs/design.md section 7.4), then each module in tools/.
 mods=.
+for m in verify tokensource; do
+	if [ -f "$m/go.mod" ]; then
+		mods="$mods $m"
+	fi
+done
 for f in $(find tools -name go.mod | sort); do
 	mods="$mods $(dirname "$f")"
 done

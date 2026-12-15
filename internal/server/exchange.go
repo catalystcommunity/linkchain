@@ -267,14 +267,15 @@ func (s *Service) mldsaKeys() []*token.Key {
 
 // signingKey gives the key that signs for the audience a (section 4.3):
 // the active ML-DSA-44 key for an ML-DSA audience, and for an EdDSA
-// audience the EdDSA key that LINKCHAIN_SIGNING_KIDS names for it. With no
-// such key, the error is 500 and a log line names the audience.
+// audience the EdDSA key of that audience that LINKCHAIN_SIGNING_KIDS
+// names for it. With no such key, the error is 500 and a log line names the
+// audience.
 func (s *Service) signingKey(a store.Audience) (*token.Key, error) {
 	if a.Alg == token.MLDSA44 {
 		return s.signing, nil
 	}
 	if a.Alg == token.EdDSA {
-		if k := s.key(s.cfg.SigningKIDs[a.Name]); k != nil && k.Alg() == token.EdDSA && s.cfg.SigningKIDs[a.Name] != "" {
+		if k := s.key(s.cfg.SigningKIDs[a.Name]); k != nil && k.Alg() == token.EdDSA && k.Audience() == a.Name && s.cfg.SigningKIDs[a.Name] != "" {
 			return k, nil
 		}
 	}

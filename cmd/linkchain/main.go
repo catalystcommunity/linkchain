@@ -1,9 +1,11 @@
-// Command linkchain is the linkchain server. It serves GET /healthz and the
+// Command linkchain is the linkchain server. It serves GET /healthz, the
 // sign-in (docs/design.md section 8): the TokenService at /rpc/, and
-// /login/start and /login/callback. Its configuration is the LINKCHAIN_*
+// /login/start and /login/callback, and the key routes /jwks/<audience>.json
+// and /.well-known/jwks.json (section 4.3). Its configuration is the LINKCHAIN_*
 // variables of section 13; secrets come from files.
-// "linkchain keygen --alg ML-DSA-44|EdDSA --out FILE" writes a new signing
-// key file and prints its kid.
+// "linkchain keygen --alg ML-DSA-44|EdDSA [--aud AUDIENCE] --out FILE"
+// writes a new signing key file and prints its kid; an EdDSA key needs the
+// audience that it signs for.
 package main
 
 import (
@@ -259,7 +261,8 @@ func serve(ctx context.Context, l net.Listener, log *slog.Logger, h http.Handler
 }
 
 // newHandler gives the HTTP routes of linkchain: /healthz, and the routes
-// of signin (/rpc/ and /login/) when it is not nil.
+// of signin (/rpc/, /login/, /jwks/, and /.well-known/jwks.json) when it is
+// not nil.
 func newHandler(signin http.Handler) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -269,6 +272,8 @@ func newHandler(signin http.Handler) http.Handler {
 	if signin != nil {
 		m.Handle("/rpc/", signin)
 		m.Handle("/login/", signin)
+		m.Handle("/jwks/", signin)
+		m.Handle("/.well-known/jwks.json", signin)
 	}
 	return m
 }
