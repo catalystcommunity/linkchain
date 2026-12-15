@@ -1,0 +1,14 @@
+# The build context of the Dockerfile: only the inputs of the build of
+# cmd/linkchain. Everything else stays out, also local secrets such as
+# .env files and key files.
+*
+!go.mod
+!go.sum
+!api/
+!cmd/
+!internal/
+# Test outputs and editor files inside those directories.
+**/*.test
+**/*.out
+**/*.swp
+**/.DS_Store

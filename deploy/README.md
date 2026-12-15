@@ -1,0 +1,99 @@
+# Deploy linkchain
+
+Plain Kubernetes manifests for the namespace `linkchain`
+(docs/design.md section 13):
+
+- `namespace.yaml`: the namespace `linkchain`.
+- `deployment.yaml`: one replica with strategy `Recreate`, the
+  `LINKCHAIN_*` variables, the secrets as mounted files, readiness
+  `GET /readyz` and liveness `GET /healthz`, a non-root user, a read-only
+  root file system, and no service account token.
+- `service.yaml`: the Service `linkchain`, port 80 to the port `http`
+  (8080) of the pod.
+
+All host names, the image, and the kid in these files are examples
+(`example.local` and `REPLACE-WITH-...`). Replace them before you apply
+the files. The public URL needs an https proxy or ingress in front of the
+Service; it is not part of these files. When that proxy sets
+`X-Forwarded-For`, put its addresses in `LINKCHAIN_TRUSTED_PROXIES`.
+
+## Secrets to make
+
+linkchain reads its secrets from files, never from the environment. Make
+these three Secrets in the namespace `linkchain` before you apply the
+Deployment. Keep the files out of the repository.
+
+1. `linkchain-keys`: the keys directory (`LINKCHAIN_KEYS_DIR`, mounted at
+   `/var/run/secrets/linkchain/keys`). One signing key file for each key,
+   made with `linkchain keygen` (see the README of the repository): one
+   ML-DSA-44 key, and an EdDSA key for each EdDSA audience. Put the kid
+   that `keygen` printed in `LINKCHAIN_SIGNING_KIDS`.
+
+   ```sh
+   kubectl -n linkchain create secret generic linkchain-keys \
+     --from-file=mldsa.json=./keys/mldsa.json
+   ```
+
+2. `linkchain-database`: the database URL file and the PostgreSQL
+   passfile (mounted at `/var/run/secrets/linkchain/database`).
+   - `url`: the database URL file, for
+     `linkchain grant-role --database-url-file`. It can be the value of
+     `LINKCHAIN_DATABASE_URL`, or the same URL with the password.
+   - `pgpass`: the passfile that `LINKCHAIN_DATABASE_URL` names in
+     `passfile=`, one line `host:port:database:user:password`.
+     `LINKCHAIN_DATABASE_URL` has no password: linkchain refuses a URL with
+     a password in the environment.
+
+   ```sh
+   kubectl -n linkchain create secret generic linkchain-database \
+     --from-file=url=./database-url \
+     --from-file=pgpass=./pgpass
+   ```
+
+   For example, `database-url`:
+   `postgres://linkchain@postgres.example.local:5432/linkchain?sslmode=require&passfile=/var/run/secrets/linkchain/database/pgpass`,
+   and `pgpass`:
+   `postgres.example.local:5432:linkchain:linkchain:REPLACE-WITH-THE-PASSWORD`.
+
+3. `linkchain-linkkeys`: the LinkKeys runtime file
+   (`LINKCHAIN_LINKKEYS_RUNTIME`, mounted at
+   `/var/run/secrets/linkchain/linkkeys/runtime.json`): the private RP
+   file of the LinkKeys application account `linkchain`, with its API key.
+
+   ```json
+   {"rp_domain": "example.local", "tcp_address": "rp.example.local:4987",
+    "fingerprints": ["REPLACE-WITH-64-HEX-CHARACTERS"], "api_key": "REPLACE-WITH-THE-API-KEY"}
+   ```
+
+   ```sh
+   kubectl -n linkchain create secret generic linkchain-linkkeys \
+     --from-file=runtime.json=./runtime.json
+   ```
+
+## Apply
+
+```sh
+kubectl apply -f deploy/namespace.yaml
+# make the three Secrets
+kubectl apply -f deploy/deployment.yaml -f deploy/service.yaml
+kubectl -n linkchain rollout status deployment/linkchain
+```
+
+linkchain applies its database migrations at start. The pod is ready when
+`GET /readyz` is 200: the database answers and the signing keys loaded.
+
+## The first admin
+
+No admin exists after the first start, so no one can call
+`set-subject-roles`. Give the first admin the role `linkchain.admin` with
+`grant-role`, in the pod (the image has the binary and no shell):
+
+```sh
+kubectl -n linkchain exec deploy/linkchain -- /linkchain grant-role \
+  --database-url-file /var/run/secrets/linkchain/database/url \
+  --subject user:REPLACE-WITH-THE-USER-ID@example.local \
+  --role linkchain.admin
+```
+
+The subject of a person is `user:<LinkKeys user ID>@<domain>`. After a
+sign-in, the log line `"msg":"sign-in"` shows it in `sub`.

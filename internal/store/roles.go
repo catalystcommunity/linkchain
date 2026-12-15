@@ -100,6 +100,25 @@ func (db *DB) SetRoleSubjects(ctx context.Context, role string, subjects []strin
 	return out, err
 }
 
+// GrantRole adds the role role to subject, and keeps the other roles of
+// subject. A row that exists stays as it is, with its granted_by and
+// granted_ms. It gives the row, and whether it is new.
+func (db *DB) GrantRole(ctx context.Context, subject, role, grantedBy string, nowMs int64) (RoleAssignment, bool, error) {
+	var out RoleAssignment
+	added := false
+	err := pgx.BeginFunc(ctx, db.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `INSERT INTO roles (subject, role, granted_by, granted_ms) VALUES ($1, $2, $3, $4)
+		  ON CONFLICT (subject, role) DO NOTHING`, subject, role, grantedBy, nowMs)
+		if err != nil {
+			return err
+		}
+		added = tag.RowsAffected() == 1
+		return tx.QueryRow(ctx, `SELECT `+roleCols+` FROM roles WHERE subject = $1 AND role = $2`, subject, role).
+			Scan(&out.Subject, &out.Role, &out.GrantedBy, &out.GrantedMs)
+	})
+	return out, added, err
+}
+
 const roleScopeCols = `audience, role, scope, granted_by, granted_ms`
 
 func scanRoleScopes(rows pgx.Rows) ([]RoleScope, error) {

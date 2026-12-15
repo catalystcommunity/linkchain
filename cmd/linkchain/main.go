@@ -1,11 +1,15 @@
-// Command linkchain is the linkchain server. It serves GET /healthz, the
-// sign-in (docs/design.md section 8): the TokenService at /rpc/, and
-// /login/start and /login/callback, and the key routes /jwks/<audience>.json
-// and /.well-known/jwks.json (section 4.3). Its configuration is the LINKCHAIN_*
-// variables of section 13; secrets come from files.
+// Command linkchain is the linkchain server. It serves GET /healthz and GET
+// /readyz (docs/design.md section 14), the sign-in (section 8): the
+// TokenService at /rpc/, and /login/start and /login/callback, and the key
+// routes /jwks/<audience>.json and /.well-known/jwks.json (section 4.3). Its
+// configuration is the LINKCHAIN_* variables of section 13; secrets come
+// from files.
 // "linkchain keygen --alg ML-DSA-44|EdDSA [--aud AUDIENCE] --out FILE"
 // writes a new signing key file and prints its kid; an EdDSA key needs the
 // audience that it signs for.
+// "linkchain grant-role --database-url-file FILE --subject S --role R" adds
+// one role in the database (granted_by "bootstrap"), so the first admin can
+// get linkchain.admin before any admin exists.
 package main
 
 import (
@@ -246,7 +250,48 @@ func runOn(ctx context.Context, l net.Listener, cfg config, log *slog.Logger) er
 		l.Close()
 		return err
 	}
-	return serve(ctx, l, log, newHandler(svc.Handler()))
+	return serve(ctx, l, log, newHandler(svc.Handler(), readiness(db, svc.KeysLoaded)))
+}
+
+// readyTimeout is the longest wait for the database ping of GET /readyz.
+const readyTimeout = 2 * time.Second
+
+// pinger is the database of GET /readyz.
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// readiness gives the check of GET /readyz (section 14): nil when the
+// signing keys loaded and the database answers a ping within readyTimeout,
+// and otherwise an error with a short reason. The check returns by the
+// deadline also when the ping does not.
+func readiness(db pinger, keysLoaded func() bool) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if keysLoaded == nil || !keysLoaded() {
+			return errors.New("signing keys not loaded")
+		}
+		if db == nil {
+			return errors.New("no database")
+		}
+		ctx, cancel := context.WithTimeout(ctx, readyTimeout)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- db.Ping(ctx) }()
+		var err error
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return fmt.Errorf("database did not answer within %s", readyTimeout)
+		default:
+			return errors.New("database does not answer")
+		}
+	}
 }
 
 // serve serves h on l until ctx ends. Then it drains open requests and
@@ -260,14 +305,30 @@ func serve(ctx context.Context, l net.Listener, log *slog.Logger, h http.Handler
 	return err
 }
 
-// newHandler gives the HTTP routes of linkchain: /healthz, and the routes
-// of signin (/rpc/, /login/, /jwks/, and /.well-known/jwks.json) when it is
-// not nil.
-func newHandler(signin http.Handler) http.Handler {
+// newHandler gives the HTTP routes of linkchain: /healthz, /readyz with the
+// check ready (nil: not ready), and the routes of signin (/rpc/, /login/,
+// /jwks/, and /.well-known/jwks.json) when it is not nil. /healthz is 200
+// while the process runs; /readyz is 200 only when ready gives nil, and
+// otherwise 503 with the reason.
+func newHandler(signin http.Handler, ready func(context.Context) error) http.Handler {
+	if ready == nil {
+		ready = readiness(nil, nil)
+	}
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write([]byte("ok"))
+	})
+	m.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		h.Set("Cache-Control", "no-store")
+		if err := ready(r.Context()); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			w.Write([]byte("not ready: " + err.Error()))
+			return
+		}
+		w.Write([]byte("ready"))
 	})
 	if signin != nil {
 		m.Handle("/rpc/", signin)

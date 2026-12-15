@@ -67,3 +67,47 @@ func TestNewChecksConfig(t *testing.T) {
 		})
 	}
 }
+
+// A service that New gave has its signing keys; no service has none.
+func TestKeysLoaded(t *testing.T) {
+	ml, err := token.GenerateKey(token.MLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := server.New(server.Config{DB: &store.DB{}, LinkKeys: &lk.Client{RPDomain: "example.local"}, PublicURL: public,
+		Keys: []*token.Key{ml}, SigningKIDs: map[string]string{token.MLDSA44: ml.KID()},
+		SessionIdle: time.Hour, SessionMax: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svc.KeysLoaded() {
+		t.Fatal("KeysLoaded of a new service is false")
+	}
+	var none *server.Service
+	if none.KeysLoaded() {
+		t.Fatal("KeysLoaded of no service is true")
+	}
+}
+
+func TestCheckNames(t *testing.T) {
+	for _, s := range []string{"user:" + aliceID + "@example.local", "service:ops", "runner:a-1"} {
+		if err := server.CheckSubjectName(s); err != nil {
+			t.Errorf("CheckSubjectName(%q): %v", s, err)
+		}
+	}
+	for _, s := range []string{"user:alice@example.local", "app:x", "Service:ops", ""} {
+		if err := server.CheckSubjectName(s); err == nil || !strings.Contains(err.Error(), "subject: \""+s+"\" is not a subject") {
+			t.Errorf("CheckSubjectName(%q) = %v, want \"is not a subject\"", s, err)
+		}
+	}
+	for _, r := range []string{"linkchain.admin", "a_b-c.1"} {
+		if err := server.CheckRoleName(r); err != nil {
+			t.Errorf("CheckRoleName(%q): %v", r, err)
+		}
+	}
+	for _, r := range []string{"Linkchain.Admin", "a b", "a:b", "", strings.Repeat("r", 65)} {
+		if err := server.CheckRoleName(r); err == nil || !strings.Contains(err.Error(), "role: \""+r+"\" is not a role name") {
+			t.Errorf("CheckRoleName(%q) = %v, want \"is not a role name\"", r, err)
+		}
+	}
+}
