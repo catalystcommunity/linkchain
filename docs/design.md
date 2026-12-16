@@ -393,8 +393,8 @@ in slice 1. A client imports only the service that it uses.
 
 | Operation | Input | Output | Caller |
 | --- | --- | --- | --- |
-| `begin-login` | `client` (an audience name), `? identity_hint`, `? return_url` | `login_id`, `url`, `expires_ms` | anyone |
-| `poll-login` | `login_id`, `? wait_ms`, `? code` | `status`, `? credential`, `? subject`, `? expires_ms` | the holder of `login_id` |
+| `begin-login` | `client` (an audience name), `? identity_hint`, `? return_url`, `? credential_key` | `login_id`, `url`, `expires_ms` | anyone |
+| `poll-login` | `login_id`, `? wait_ms`, `? code` | `status`, `? credential`, `? sealed_credential`, `? subject`, `? expires_ms` | the holder of `login_id` |
 | `exchange` | section 5.2 | `token`, `audience`, `subject`, `scope`, `expires_ms` | the holder of a credential |
 | `who-am-i` | none | `subject`, `audience`, `scope`, `expires_ms`, `? name` | any token |
 | `end-session` | none | none | a person's credential (ends its own session) |
@@ -445,7 +445,8 @@ does not apply to the linkchain contract. These rules apply:
 - Go module `github.com/catalystcommunity/linkchain/tokensource`: holds a
   credential file, renews it at 2/3 of its life, and gives a cached
   audience token for each audience. It gets a new audience token before
-  the old one expires.
+  the old one expires. `OpenSealedCredential` opens the
+  `sealed_credential` of `poll-login` (section 8.1).
 - Rust: a verifier with the same rules, with RustCrypto `ml-dsa` and
   `ed25519-dalek` (pin the versions). Magi's release and egress services
   need it (section 12.2).
@@ -466,6 +467,36 @@ linkchain keeps the Magi flow as it is. The binding rules stay:
   hashes of `login_id`, the start token, `lk_state`, and the cookie.
 - `poll-login` gives the credential one time, with a one-time code. The
   code works until the login expires (`expires_ms` of `begin-login`).
+- A client can get the credential sealed to a one-time key (see below).
+  Then only that client process can open the credential.
+
+Sealed delivery of the credential:
+
+- Why: the credential has a long life. Without a seal, `poll-login` gives
+  it in plain text inside TLS. Each TLS end in front of linkchain (an
+  ingress proxy, a CDN, or their logs) can see it.
+- The client makes a new ML-KEM-768 key pair in memory for each sign-in.
+  It sends the encapsulation key in `credential_key` of `begin-login`
+  (base64url without padding).
+- `begin-login` decodes the key and checks it with `crypto/mlkem`. A key
+  that is not valid is an invalid-argument error (400). linkchain keeps
+  the key with the pending login. The key leaves the database when the
+  credential is delivered, when the login fails, and when a poll finds
+  the login expired.
+- When the login has a `credential_key`, `poll-login` never gives
+  `credential`. It gives `sealed_credential`: base64url (no padding) of
+  the ML-KEM ciphertext (1088 bytes), the AES-256-GCM nonce (12 bytes),
+  and the credential sealed with AES-256-GCM. The AES key is the 32-byte
+  ML-KEM shared secret. The additional data is the fixed string
+  `linkchain sealed credential v1`. All other fields of the reply are the
+  same as without a key.
+- Go clients open it with `tokensource.OpenSealedCredential` and the
+  decapsulation key. A wrong key or changed data gives
+  `tokensource.ErrSealedCredential`.
+- Without `credential_key`, `poll-login` gives `credential` as before.
+  The web and Android clients do not send a key yet.
+- The seal is only for the credential of `poll-login`. `exchange` and
+  the token formats do not change.
 
 ### 8.2 Origins
 
