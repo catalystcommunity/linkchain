@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The tests run the real tools/check.sh with /bin/sh, the interpreter of its
@@ -546,11 +547,68 @@ func (e *ciEnv) run(t *testing.T, env ...string) (int, string, string) {
 		"FAKE_RUNNER_HOME="+e.runnerHome, "POSTGRESQL_LIB_DIR="+e.pgLib,
 		"REACTORCIDE_CODE_DIR="+e.code, "GOTOOLCHAIN=local", "GOFLAGS=-modcacherw"), env...)
 	code, out := runCmd(t, cmd)
+	e.waitProcesses(t)
 	log, err := os.ReadFile(e.log)
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	return code, out, string(log)
+}
+
+// waitProcesses waits until no process has CI_STATE of e in its
+// environment, which each process that the script starts inherits. A process
+// can outlive the script: the go command starts its telemetry child with
+// setsid, and the child writes in HOME/.config/go/telemetry, a temp
+// directory of the test, after the script ends. If the child is still there
+// when the test ends, the cleanup of the temp directory fails with "directory
+// not empty". A process that is still there after 30 seconds is killed,
+// and the test fails. The processes are read from /proc, which Linux has.
+func (e *ciEnv) waitProcesses(t *testing.T) {
+	t.Helper()
+	marker := "CI_STATE=" + e.state
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		entries, err := os.ReadDir("/proc")
+		if os.IsNotExist(err) {
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		var left []int
+		for _, entry := range entries {
+			pid, err := strconv.Atoi(entry.Name())
+			if err != nil {
+				continue
+			}
+			// A process that ended, or that another user owns, has no
+			// environment to read.
+			environ, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+			if err != nil {
+				continue
+			}
+			for _, kv := range strings.Split(string(environ), "\x00") {
+				if kv == marker {
+					left = append(left, pid)
+					break
+				}
+			}
+		}
+		if len(left) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			for _, pid := range left {
+				cmdline, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+				t.Errorf("process %d (%s) of the CI script still runs after the script ended",
+					pid, strings.ReplaceAll(strings.TrimRight(string(cmdline), "\x00"), "\x00", " "))
+				if p, err := os.FindProcess(pid); err == nil {
+					p.Kill()
+				}
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // envCheck is a tools/check.sh of the source checkout that writes the
@@ -687,6 +745,26 @@ func TestCIChecksScriptNoPostgres(t *testing.T) {
 	}
 	if strings.Contains(out, "SOURCE CHECKOUT") {
 		t.Fatalf("the checks ran:\n%s", out)
+	}
+}
+
+// ciEnv.run returns only after each process that the script starts has
+// ended, as the telemetry child of the go command, which outlives the
+// script and writes in the temp HOME.
+func TestCIChecksScriptWaitsForProcesses(t *testing.T) {
+	if !isDir("/proc/self") {
+		t.Skip("no /proc to find the processes of the script")
+	}
+	e := newCIEnv(t, t.TempDir())
+	e.addPostgres(t, "18")
+	writeFile(t, filepath.Join(e.code, "tools", "check.sh"),
+		"#!/bin/sh\n(sleep 1; mkdir -p \"$HOME/late\") </dev/null >/dev/null 2>&1 &\necho SOURCE CHECKOUT\n")
+	code, out, _ := e.run(t)
+	if code != 0 || !strings.Contains(out, "SOURCE CHECKOUT") {
+		t.Fatalf("exit %d, want 0 and the checks run:\n%s", code, out)
+	}
+	if !isDir(filepath.Join(e.home, "late")) {
+		t.Fatalf("run returned before the process that the script started in the background ended")
 	}
 }
 
