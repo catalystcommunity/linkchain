@@ -287,6 +287,15 @@ in a Kubernetes pod, see [deploy/README.md](deploy/README.md#the-cutover-from-ma
      `"msg":"legacy renewal"` with the subject. A `magi1.` token never
      exchanges for another audience and is never a bearer token. After
      `LINKCHAIN_LEGACY_UNTIL`, linkchain refuses it.
+   - Each `runner:` or `inference:` machine moves by itself: point
+     `credential_file` in its config at a copy of its `magi1.` token file
+     (mode 600). The first start converts it: tokensource (package
+     `tokensource`) renews a `magi1.` token at once, before any other
+     call, writes the new linkchain credential to the file, and uses it
+     from then on. While that renewal fails, each call gives the error of
+     the legacy renewal (tried again after 1 hour when linkchain refuses
+     it, after 1 minute for another failure) and the `magi1.` token is
+     never sent for another audience.
 6. After 31 days: remove `LINKCHAIN_LEGACY_KEYS` and
    `LINKCHAIN_LEGACY_UNTIL`, remove `magi1.` from all verifiers, and remove
    the identity parts of Magi (design section 12.3, step 6).

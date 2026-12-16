@@ -1,8 +1,12 @@
 package tokensource_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	api "github.com/catalystcommunity/linkchain/api"
 	lk "github.com/catalystcommunity/linkchain/internal/linkkeys"
 	"github.com/catalystcommunity/linkchain/internal/server"
 	"github.com/catalystcommunity/linkchain/internal/store"
@@ -27,9 +32,11 @@ import (
 )
 
 const (
-	public  = "https://linkchain.example.local"
-	machine = "runner:r1"
-	day     = 24 * time.Hour
+	public     = "https://linkchain.example.local"
+	machine    = "runner:r1"
+	day        = 24 * time.Hour
+	magiIssuer = "magi"
+	magiKID    = "magi-2026"
 )
 
 // clock is a fake clock that the server and the Source share.
@@ -51,13 +58,16 @@ func (c *clock) Set(t time.Time) {
 }
 
 // linkchain is a real linkchain server (internal/server over TLS, with a
-// database) for the machine runner:r1, whose role app.user gives x:read in
-// the audience app (max_ttl 1 hour).
+// database) for the machine runner:r1 that import-magi made, whose role
+// app.user gives x:read in the audience app and release:read in the
+// audience magi (max_ttl 1 hour). Its legacy renewal takes the magi1.
+// tokens of magiKey until 31 days after the start.
 type linkchain struct {
-	hs   *httptest.Server
-	keys testenv.Keys
-	logs *strings.Builder
-	mu   *sync.Mutex
+	hs      *httptest.Server
+	keys    testenv.Keys
+	magiKey ed25519.PrivateKey
+	logs    *strings.Builder
+	mu      *sync.Mutex
 }
 
 func startLinkchain(t *testing.T, c *clock) linkchain {
@@ -68,24 +78,31 @@ func startLinkchain(t *testing.T, c *clock) linkchain {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	if _, err := db.PutAudience(ctx, store.Audience{Name: "app", Alg: token.MLDSA44, MaxTTLMs: time.Hour.Milliseconds(),
-		AllowedDomains: []string{"example.local"}, CreatedMs: 1, CreatedBy: "test"}); err != nil {
-		t.Fatal(err)
+	for aud, scope := range map[string]string{"app": "x:read", "magi": "release:read"} {
+		if _, err := db.PutAudience(ctx, store.Audience{Name: aud, Alg: token.MLDSA44, MaxTTLMs: time.Hour.Milliseconds(),
+			AllowedDomains: []string{"example.local"}, CreatedMs: 1, CreatedBy: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.SetRoleScopes(ctx, aud, "app.user", []string{scope}, "test", 1); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := db.PutSubject(ctx, store.Subject{Subject: machine, Class: store.ClassMachine, Renews: true, CreatedMs: 1, CreatedBy: "test"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.SetRoleScopes(ctx, "app", "app.user", []string{"x:read"}, "test", 1); err != nil {
+	if _, err := db.PutSubject(ctx, store.Subject{Subject: machine, Class: store.ClassMachine, Renews: true, CreatedMs: 1, CreatedBy: store.ImportedFromMagi}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.SetSubjectRoles(ctx, machine, []string{"app.user"}, "test", 1); err != nil {
 		t.Fatal(err)
 	}
 	keys := testenv.NewKeys(t)
-	l := linkchain{keys: keys, logs: &strings.Builder{}, mu: &sync.Mutex{}}
+	magiPub, magiKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := linkchain{keys: keys, magiKey: magiKey, logs: &strings.Builder{}, mu: &sync.Mutex{}}
 	svc, err := server.New(server.Config{DB: db, LinkKeys: &lk.Client{RPDomain: "example.local"}, PublicURL: public,
 		Keys: []*token.Key{keys.Signing}, SigningKIDs: map[string]string{token.MLDSA44: keys.Signing.KID()},
-		SessionIdle: day, SessionMax: 30 * day, Now: c.Now, Log: slog.New(slog.NewJSONHandler(lockedWriter{l.mu, l.logs}, nil))})
+		SessionIdle: day, SessionMax: 30 * day, Now: c.Now, Log: slog.New(slog.NewJSONHandler(lockedWriter{l.mu, l.logs}, nil)),
+		LegacyKeys: []server.LegacyKey{{Issuer: magiIssuer, KID: magiKID, PublicKey: magiPub}}, LegacyUntil: c.Now().Add(31 * day)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +138,57 @@ func (l linkchain) credential(t *testing.T, iat time.Time) string {
 		t.Fatal(err)
 	}
 	return tok
+}
+
+// magi1 gives the magi1. token of Magi for sub, issued at iat and good for
+// a day, signed with signer: "magi1.<payload>.<signature>", the signature
+// Ed25519 over the ASCII bytes "magi1.<payload>".
+func magi1(t *testing.T, signer ed25519.PrivateKey, sub string, iat time.Time) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"sub": sub, "kind": "machine", "scopes": []string{"release:read"}, "iss": magiIssuer,
+		"kid": magiKID, "iat": iat.Unix(), "exp": iat.Add(day).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := base64.RawURLEncoding.EncodeToString(b)
+	return "magi1." + payload + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(signer, []byte("magi1."+payload)))
+}
+
+// recorder is an http.RoundTripper that keeps the request of each exchange
+// before it sends it with next.
+type recorder struct {
+	t    *testing.T
+	next http.RoundTripper
+	mu   sync.Mutex
+	reqs []api.ExchangeRequest
+}
+
+func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	x, err := api.DecodeExchangeRequest(body)
+	if err != nil {
+		r.t.Errorf("request %s: not an exchange request: %v", req.URL.Path, err)
+	}
+	r.mu.Lock()
+	r.reqs = append(r.reqs, x)
+	r.mu.Unlock()
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	return r.next.RoundTrip(req)
+}
+
+func (r *recorder) requests() []api.ExchangeRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]api.ExchangeRequest(nil), r.reqs...)
+}
+
+// recordingClient gives a copy of c whose requests r keeps.
+func recordingClient(t *testing.T, c *http.Client) (*http.Client, *recorder) {
+	r := &recorder{t: t, next: c.Transport}
+	return &http.Client{Transport: r, Timeout: c.Timeout}, r
 }
 
 // writeCredential writes the credential file of mode 600 in a new
@@ -340,6 +408,176 @@ func TestRefusedRenewalKeepsCredential(t *testing.T) {
 	// An audience token needs a valid credential.
 	if _, err := src.Token(ctx, "app"); err == nil || !strings.Contains(err.Error(), "the credential expired at") {
 		t.Fatalf("audience token with an expired credential: %v", err)
+	}
+}
+
+// Against a real linkchain server: a fresh magi1. token in the credential
+// file (not at 2/3 of its life) renews at the first Token call by the legacy
+// renewal, the file then has the new linkchain credential, and the exchange
+// for magi uses the new credential, never the magi1. token. After that, the
+// normal rules apply. A magi1. token that linkchain refuses gives the error
+// of the legacy renewal and no exchange for magi.
+func TestMagi1RenewsAtOnce(t *testing.T) {
+	t0 := time.Now().Truncate(time.Second)
+	c := &clock{t: t0}
+	l := startLinkchain(t, c)
+	ctx := context.Background()
+	m := magi1(t, l.magiKey, machine, t0)
+	path := writeCredential(t, m)
+	hc, rec := recordingClient(t, l.hs.Client())
+	src, err := tokensource.New(l.hs.URL, path, tokensource.WithHTTPClient(hc), tokensource.WithClock(c.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := src.Token(ctx, "magi")
+	if err != nil {
+		t.Fatalf("Token(magi) with a magi1. token in the file: %v", err)
+	}
+	renewed := readFile(t, path)
+	if renewed == m || strings.HasPrefix(renewed, "magi1.") {
+		t.Fatalf("the credential file still has the magi1. token: %q", renewed)
+	}
+	cl, err := token.Verify(renewed, token.Config{Alg: token.MLDSA44, Issuer: public, Audience: tokensource.Audience,
+		Keys: []*token.Key{l.keys.Signing.Public()}, Now: c.Now})
+	if err != nil {
+		t.Fatalf("the file after the legacy renewal: %v", err)
+	}
+	if cl.Sub != machine || cl.Iat != t0.Unix() || cl.Exp != t0.Add(30*day).Unix() {
+		t.Fatalf("renewed credential %+v, want a machine credential of 30 days", cl)
+	}
+	want := []api.ExchangeRequest{
+		{SubjectToken: m, SubjectTokenType: tokensource.CredentialType, Audience: tokensource.Audience},
+		{SubjectToken: renewed, SubjectTokenType: tokensource.CredentialType, Audience: "magi"},
+	}
+	if got := rec.requests(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("exchanges %+v, want the legacy renewal and then the exchange of the new credential for magi", got)
+	}
+	if !strings.Contains(l.log(), `"msg":"legacy renewal","sub":"runner:r1"`) {
+		t.Fatalf("no legacy renewal: %s", l.log())
+	}
+	v, err := verify.New(public, "magi", verify.MLDSA44, l.hs.URL+"/jwks/magi.json", verify.WithHTTPClient(l.hs.Client()), verify.WithClock(c.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := v.Verify(tok); err != nil || p.Subject != machine || !reflect.DeepEqual(p.Scopes, []string{"release:read"}) {
+		t.Fatalf("the magi token: %+v, %v", p, err)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("credential file after the legacy renewal: %v, %v", st, err)
+	}
+	// The normal rules apply to the new credential: no renewal before 2/3
+	// of its life.
+	c.Set(t0.Add(20*day - time.Second))
+	if got, err := src.Credential(ctx); err != nil || got != renewed {
+		t.Fatalf("before 2/3 of the life of the new credential: renewed (%v)", err)
+	}
+	if n := len(rec.requests()); n != 2 {
+		t.Fatalf("%d exchanges, want 2", n)
+	}
+
+	// Credential renews a magi1. token first too.
+	c.Set(t0)
+	m2 := magi1(t, l.magiKey, machine, t0)
+	path2 := writeCredential(t, m2)
+	src2, err := tokensource.New(l.hs.URL, path2, tokensource.WithHTTPClient(l.hs.Client()), tokensource.WithClock(c.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := src2.Credential(ctx)
+	if err != nil || got == m2 || got != readFile(t, path2) {
+		t.Fatalf("Credential with a magi1. token in the file: %v", err)
+	}
+
+	// A magi1. token of a key that linkchain does not have: the legacy
+	// renewal is refused, and nothing exchanges it for magi.
+	_, other, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := magi1(t, other, machine, t0)
+	path3 := writeCredential(t, bad)
+	hc3, rec3 := recordingClient(t, l.hs.Client())
+	src3, err := tokensource.New(l.hs.URL, path3, tokensource.WithHTTPClient(hc3), tokensource.WithClock(c.Now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src3.Token(ctx, "magi"); err == nil || !strings.Contains(err.Error(), "the legacy renewal of the magi1. token failed") ||
+		!strings.Contains(err.Error(), "credential_invalid: magi1. token: bad signature") {
+		t.Fatalf("Token(magi) with a refused magi1. token: %v", err)
+	}
+	want = []api.ExchangeRequest{{SubjectToken: bad, SubjectTokenType: tokensource.CredentialType, Audience: tokensource.Audience}}
+	if got := rec3.requests(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("exchanges %+v, want only the legacy renewal", got)
+	}
+	if got := readFile(t, path3); got != bad {
+		t.Fatal("a refused legacy renewal changed the file")
+	}
+}
+
+// A failed legacy renewal: Token for another audience, Token for linkchain,
+// and Credential give the error of the renewal and never the magi1. token,
+// and nothing exchanges the magi1. token for another audience. The renewal
+// is tried again after RefusedRetry (refused) or FailedRetry (another
+// failure), not at each call.
+func TestMagi1RenewalFails(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		status int
+		wait   time.Duration
+	}{
+		{http.StatusForbidden, tokensource.RefusedRetry},
+		{http.StatusServiceUnavailable, tokensource.FailedRetry},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			t0 := time.Unix(1_800_000_000, 0)
+			c := &clock{t: t0}
+			hs, calls := fakeLinkchain(t, tc.status)
+			m := magi1(t, key, machine, t0)
+			path := writeCredential(t, m)
+			hc, rec := recordingClient(t, hs.Client())
+			src, err := tokensource.New(hs.URL, path, tokensource.WithHTTPClient(hc), tokensource.WithClock(c.Now))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			wantErr := "tokensource: the legacy renewal of the magi1. token failed: tokensource: renewal: service error " +
+				strconv.Itoa(tc.status) + ": subject_not_permitted: a service credential does not renew"
+			check := func(what string, got string, err error) {
+				t.Helper()
+				if got != "" || err == nil || err.Error() != wantErr {
+					t.Fatalf("%s: %q, %v, want the error %q", what, got, err, wantErr)
+				}
+			}
+			got, err := src.Token(ctx, "magi")
+			check("Token(magi)", got, err)
+			got, err = src.Token(ctx, tokensource.Audience)
+			check("Token(linkchain)", got, err)
+			got, err = src.Credential(ctx)
+			check("Credential", got, err)
+			want := []api.ExchangeRequest{{SubjectToken: m, SubjectTokenType: tokensource.CredentialType, Audience: tokensource.Audience}}
+			if got := rec.requests(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("exchanges %+v, want one legacy renewal and no exchange for magi", got)
+			}
+			c.Set(t0.Add(tc.wait - time.Second))
+			got, err = src.Token(ctx, "magi")
+			check("Token(magi) before the retry wait", got, err)
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("%d calls before the retry wait, want 1", n)
+			}
+			c.Set(t0.Add(tc.wait))
+			got, err = src.Token(ctx, "magi")
+			check("Token(magi) after the retry wait", got, err)
+			want = append(want, want[0])
+			if got := rec.requests(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("exchanges after the retry wait %+v, want two legacy renewals and no exchange for magi", got)
+			}
+			if got := readFile(t, path); got != m {
+				t.Fatal("a failed legacy renewal changed the file")
+			}
+		})
 	}
 }
 

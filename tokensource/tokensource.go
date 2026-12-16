@@ -7,6 +7,13 @@
 //   - Token gives a token of an audience by exchange of the credential. It
 //     keeps the token, and gets a new one at 2/3 of its life, before it
 //     expires.
+//   - A magi1. token of Magi in the file (the move from Magi, README.md,
+//     "Move from Magi", step 5: the machine config points the credential
+//     file at a copy of its magi1. token file) is always due: the first
+//     Credential or Token call renews it by exchange to linkchain (the
+//     legacy renewal), and writes the new credential to the file. The
+//     Source never uses a magi1. token as a credential: while its renewal
+//     fails, Credential and Token give the error of the renewal.
 //
 // A credential that does not renew (a service credential, section 5.4)
 // stays in use until it expires: a refused renewal is tried again after
@@ -50,6 +57,9 @@ const (
 	// CallTimeout is the longest time of one call with the default HTTP
 	// client.
 	CallTimeout = 30 * time.Second
+
+	// magi1Prefix starts each magi1. token of Magi.
+	magi1Prefix = "magi1."
 )
 
 // Option changes a Source at New.
@@ -73,6 +83,7 @@ type Source struct {
 	mu         sync.Mutex
 	cred       held
 	renewAfter time.Time // no renewal before this time after a failure
+	legacyErr  error     // the error of the last failed renewal of a magi1. token
 	tokens     map[string]held
 }
 
@@ -153,7 +164,9 @@ func parseHeld(tok string) (held, error) {
 
 // Credential gives the credential. At 2/3 of its life it renews it first,
 // and writes the new credential to the file. When the renewal fails, it
-// gives the current credential while it is still valid.
+// gives the current credential while it is still valid. A magi1. token is
+// always due, and it is never given: when its renewal fails, Credential
+// gives the error of the renewal.
 func (s *Source) Credential(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,7 +175,11 @@ func (s *Source) Credential(ctx context.Context) (string, error) {
 
 func (s *Source) credential(ctx context.Context) (string, error) {
 	now := s.now()
-	if !s.cred.due(now) || now.Before(s.renewAfter) {
+	legacy := strings.HasPrefix(s.cred.token, magi1Prefix)
+	if (!legacy && !s.cred.due(now)) || now.Before(s.renewAfter) {
+		if legacy {
+			return "", s.legacyErr
+		}
 		if !now.Before(s.cred.exp) {
 			return "", fmt.Errorf("tokensource: the credential expired at %s", s.cred.exp.UTC().Format(time.RFC3339))
 		}
@@ -171,6 +188,7 @@ func (s *Source) credential(ctx context.Context) (string, error) {
 	err := s.renew(ctx)
 	if err == nil {
 		s.renewAfter = time.Time{}
+		s.legacyErr = nil
 		return s.cred.token, nil
 	}
 	wait := FailedRetry
@@ -179,6 +197,10 @@ func (s *Source) credential(ctx context.Context) (string, error) {
 		wait = RefusedRetry
 	}
 	s.renewAfter = now.Add(wait)
+	if legacy {
+		s.legacyErr = fmt.Errorf("tokensource: the legacy renewal of the magi1. token failed: %w", err)
+		return "", s.legacyErr
+	}
 	if now.Before(s.cred.exp) {
 		return s.cred.token, nil
 	}
