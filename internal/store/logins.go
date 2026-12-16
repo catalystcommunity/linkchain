@@ -44,6 +44,10 @@ type Login struct {
 	// Identity is the identity hint of begin-login; empty when the browser
 	// gives the identity at the start.
 	Identity string
+	// ChooseIdentity is choose_identity of begin-login: the start page
+	// shows an empty identity field and does not use the remembered
+	// identity of the browser.
+	ChooseIdentity bool
 	// The LinkKeys request of the start: the identity domain that it
 	// selected, its nonce, and the IDP browser base. The callback verifies
 	// the assertion with them. The callback URL of the request is not
@@ -76,13 +80,13 @@ type LoginChange struct {
 const loginCols = `login_hash, start_hash, COALESCE(state_hash, ''), COALESCE(cookie_hash, ''),
   COALESCE(code_hash, ''), client, return_url, status, COALESCE(subject, ''), created_ms, expires_ms,
   identity, COALESCE(domain, ''), COALESCE(nonce, ''), COALESCE(api_base, ''), COALESCE(sid, ''),
-  COALESCE(credential_key, '')`
+  COALESCE(credential_key, ''), choose_identity`
 
 func scanLogin(row pgx.Row) (Login, error) {
 	var l Login
 	err := row.Scan(&l.LoginHash, &l.StartHash, &l.StateHash, &l.CookieHash, &l.CodeHash,
 		&l.Client, &l.ReturnURL, &l.Status, &l.Subject, &l.CreatedMs, &l.ExpiresMs,
-		&l.Identity, &l.Domain, &l.Nonce, &l.APIBase, &l.SID, &l.CredentialKey)
+		&l.Identity, &l.Domain, &l.Nonce, &l.APIBase, &l.SID, &l.CredentialKey, &l.ChooseIdentity)
 	return l, notFound(err)
 }
 
@@ -91,12 +95,12 @@ func scanLogin(row pgx.Row) (Login, error) {
 func (db *DB) CreateLogin(ctx context.Context, l Login) error {
 	_, err := db.pool.Exec(ctx, `INSERT INTO logins (login_hash, start_hash, state_hash, cookie_hash, code_hash,
 	  client, return_url, status, subject, created_ms, expires_ms,
-	  identity, domain, nonce, api_base, sid, credential_key)
+	  identity, domain, nonce, api_base, sid, credential_key, choose_identity)
 	  VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), $6, $7, $8, NULLIF($9, ''), $10, $11,
-	    $12, NULLIF($13, ''), NULLIF($14, ''), NULLIF($15, ''), NULLIF($16, ''), NULLIF($17, ''))`,
+	    $12, NULLIF($13, ''), NULLIF($14, ''), NULLIF($15, ''), NULLIF($16, ''), NULLIF($17, ''), $18)`,
 		l.LoginHash, l.StartHash, l.StateHash, l.CookieHash, l.CodeHash,
 		l.Client, l.ReturnURL, l.Status, l.Subject, l.CreatedMs, l.ExpiresMs,
-		l.Identity, l.Domain, l.Nonce, l.APIBase, l.SID, l.CredentialKey)
+		l.Identity, l.Domain, l.Nonce, l.APIBase, l.SID, l.CredentialKey, l.ChooseIdentity)
 	return conflict(err)
 }
 

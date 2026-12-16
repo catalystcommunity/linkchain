@@ -87,6 +87,10 @@ func TestPages(t *testing.T) {
 	field.Entered = "eve@evil.example"
 	field.What, field.Do = domainProblem("evil.example", "app")
 	code := view{Kind: pageCode, Step: stepBack, App: "app", Title: "Signed in as Alice", Name: "Alice", Code: testCode, Life: minutesText(LoginTTL)}
+	remembered := startView(tok, store.Login{Client: "app"})
+	remembered.Remembered = "alice@example.local"
+	forgotten := startView(tok, store.Login{Client: "app"})
+	forgotten.Forgotten = true
 	cases := []struct {
 		name string
 		v    view
@@ -103,6 +107,22 @@ func TestPages(t *testing.T) {
 			`<div class="problem" id="problem" role="alert"><p>People of evil.example cannot sign in to app yet.</p><p>Ask the admin of linkchain to add evil.example.</p></div>`,
 			`name="identity" value="eve@evil.example"`, `aria-describedby="identity-hint problem" aria-invalid="true"`,
 			"Continue to LinkKeys"}},
+		{"start with remembered identity", remembered, "1 Confirm here", []string{
+			"You sign in as <strong>alice@example.local</strong>.",
+			`<form method="post" action="start"><input type="hidden" name="t" value="` + tok + `">
+<input type="hidden" name="identity" value="alice@example.local">`,
+			"Continue to LinkKeys",
+			`<form method="post" action="forget"><input type="hidden" name="t" value="` + tok + `">`,
+			`<a href="start?another=1&amp;t=` + tok + `">Use another identity</a>`,
+			`<button type="submit" class="btn">Forget this identity on this device</button>`}},
+		{"start after forget", forgotten, "1 Confirm here", []string{
+			`<p class="quiet" role="status">This device does not remember your identity now.</p>`,
+			`<input id="identity" name="identity" value="" required`, "Continue to LinkKeys"}},
+		{"forgotten", forgottenPage("app", "https://app.example.local/done"), "1 Confirm here", []string{
+			"<h1>linkchain forgot your identity</h1>", "The next sign-in asks for it.",
+			`<a href="https://app.example.local/done">Back to app</a>`}},
+		{"cross-site post", crossSitePage(), "1 Confirm here", []string{
+			"<h1>This request was refused</h1>", "The request did not come from the linkchain sign-in page."}},
 		{"code", code, "3 Back to app", []string{
 			"<h1>Signed in as Alice</h1>", "Go back to app and paste this code.",
 			`<div class="code" role="group" aria-label="sign-in code"><code><span>lcd_AbCd</span><span>EfGh</span><span>IjKl</span><span>MnOp</span><span>QrSt</span><span>UvWx</span><span>Yz01</span><span>2345</span><span>6789</span><span>-_vw</span><span>xyz</span></code></div>`,

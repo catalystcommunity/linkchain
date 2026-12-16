@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -295,6 +296,29 @@ func (e env) login(b *browser, r api.BeginLoginResponse, userID, handle string) 
 	}
 	resp, page := b.do("GET", cb, nil)
 	return cb, resp, page
+}
+
+// direct opens the start link of a web or app sign-in that goes straight
+// to LinkKeys: the GET answers 303 to the IDP, with no page and no click.
+// It returns the response.
+func (b *browser) direct(startURL string) *http.Response {
+	b.e.t.Helper()
+	resp, page := b.do("GET", startURL, nil)
+	if resp.StatusCode != http.StatusSeeOther {
+		b.e.t.Fatalf("start link %d, want 303 to LinkKeys: %s", resp.StatusCode, page)
+	}
+	return resp
+}
+
+// loginDirect runs a complete web or app sign-in that goes straight to
+// LinkKeys (direct), and gives the response of the callback.
+func (e env) loginDirect(b *browser, r api.BeginLoginResponse, userID, handle string) (*http.Response, string) {
+	e.t.Helper()
+	cb, err := e.d.Authorize(b.direct(r.Url).Header.Get("Location"), userID, handle)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return b.do("GET", cb, nil)
 }
 
 // signIn runs a whole sign-in of alice and gives the poll result with the
@@ -801,7 +825,8 @@ func TestReturnURLSameTab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, resp, page := e.login(e.browser(), r, aliceID, "Alice")
+	// The identity hint is known: the start link goes straight to LinkKeys.
+	resp, page := e.loginDirect(e.browser(), r, aliceID, "Alice")
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("callback %d %q: %s", resp.StatusCode, resp.Header.Get("Location"), page)
 	}
@@ -820,7 +845,7 @@ func TestReturnURLAppScheme(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s: %v", back, err)
 	}
-	_, resp, page := e.login(e.browser(), r, aliceID, "Alice")
+	resp, page := e.loginDirect(e.browser(), r, aliceID, "Alice")
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("callback %d %q: %s", resp.StatusCode, resp.Header.Get("Location"), page)
 	}
@@ -828,6 +853,230 @@ func TestReturnURLAppScheme(t *testing.T) {
 	if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || p.Credential == nil {
 		t.Fatalf("poll = %+v", p)
 	}
+}
+
+// identityCookieOf gives the cookie linkchain_identity that resp sets, or
+// nil.
+func identityCookieOf(resp *http.Response) *http.Cookie {
+	for _, c := range resp.Cookies() {
+		if c.Name == "linkchain_identity" {
+			return c
+		}
+	}
+	return nil
+}
+
+// remembered gives the identity that the browser sends to /login/start, or
+// "".
+func (b *browser) remembered() string {
+	hu, _ := url.Parse(b.e.hs.URL)
+	for _, c := range b.hc.Jar.Cookies(&url.URL{Scheme: "https", Host: hu.Host, Path: "/login/start"}) {
+		if c.Name == "linkchain_identity" {
+			return c.Value
+		}
+	}
+	return ""
+}
+
+var anotherRE = regexp.MustCompile(`<a href="(start\?another=1&amp;t=lst_[A-Za-z0-9_-]{43})">Use another identity</a>`)
+
+// The browser remembers the identity that signed in, in a cookie with no
+// authority. A web sign-in with it goes straight to LinkKeys, with no
+// click; a CLI sign-in, choose_identity, and a domain that is not allowed
+// show the page. POST /login/forget deletes the cookie (section 8.1).
+func TestRememberedIdentity(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	back := appSite + "/done"
+	begin := func(req api.BeginLoginRequest) api.BeginLoginResponse {
+		t.Helper()
+		r, err := e.client("").BeginLogin(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	web := api.BeginLoginRequest{Client: client, ReturnUrl: &back}
+	cli := api.BeginLoginRequest{Client: client}
+	yes := true
+	choose := api.BeginLoginRequest{Client: client, ReturnUrl: &back, ChooseIdentity: &yes}
+	status := func(r api.BeginLoginResponse) string {
+		t.Helper()
+		l, err := e.db.LoginByID(ctx, store.Hash(r.LoginId))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.Status
+	}
+	// showsPage checks that the start link r shows the start page with the
+	// empty identity field, and does not use the link.
+	showsPage := func(what string, b *browser, startURL string, r api.BeginLoginResponse, not string) {
+		t.Helper()
+		resp, page := b.do("GET", startURL, nil)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(page, `<input id="identity" name="identity" value="" required`) ||
+			!strings.Contains(page, "Continue to LinkKeys") || strings.Contains(page, not) || strings.Contains(page, "Use another identity") {
+			t.Fatalf("%s: start page %d: %s", what, resp.StatusCode, page)
+		}
+		if s := status(r); s != store.LoginPending {
+			t.Fatalf("%s: login %s, want pending", what, s)
+		}
+	}
+	b := e.browser()
+
+	t.Run("cookie set after the callback", func(t *testing.T) {
+		r := begin(web)
+		showsPage("no remembered identity", b, r.Url, r, "You sign in as")
+		cb, err := e.d.Authorize(b.start(r.Url, "Alice@Example.Local"), aliceID, "Alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, page := b.do("GET", cb, nil)
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("callback %d: %s", resp.StatusCode, page)
+		}
+		redirectCode(t, resp.Header.Get("Location"), back)
+		c := identityCookieOf(resp)
+		if c == nil || c.Value != "alice@example.local" || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode ||
+			c.Path != "/login" || c.MaxAge != 400*24*60*60 {
+			t.Fatalf("identity cookie %+v", c)
+		}
+		if got := b.remembered(); got != "alice@example.local" {
+			t.Fatalf("remembered %q", got)
+		}
+	})
+
+	t.Run("web sign-in with the cookie goes straight to LinkKeys", func(t *testing.T) {
+		r := begin(web)
+		resp := b.direct(r.Url)
+		idp, err := url.Parse(resp.Header.Get("Location"))
+		if err != nil || idp.Host != "idp.example.local" || idp.Query().Get("username") != "alice" {
+			t.Fatalf("IDP URL %s", resp.Header.Get("Location"))
+		}
+		var binding *http.Cookie
+		for _, c := range resp.Cookies() {
+			if strings.HasPrefix(c.Name, "linkchain_login_") {
+				binding = c
+			}
+		}
+		if binding == nil || binding.Value == "" || binding.Path != "/login/callback" || !binding.HttpOnly || !binding.Secure {
+			t.Fatalf("binding cookie %+v", binding)
+		}
+		l, err := e.db.LoginByID(ctx, store.Hash(r.LoginId))
+		if err != nil || l.Status != store.LoginStarted || l.CookieHash != store.Hash(binding.Value) {
+			t.Fatalf("login %+v, %v", l, err)
+		}
+		// The start link works one time.
+		if resp, page := b.do("GET", r.Url, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "This sign-in link was already used") {
+			t.Fatalf("second GET %d: %s", resp.StatusCode, page)
+		}
+		cb, err := e.d.Authorize(idp.String(), aliceID, "Alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, page := b.do("GET", cb, nil)
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("callback %d: %s", resp.StatusCode, page)
+		}
+		code := redirectCode(t, resp.Header.Get("Location"), back)
+		if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || str(p.Subject) != "user:"+aliceID+"@example.local" {
+			t.Fatalf("poll = %+v", p)
+		}
+	})
+
+	t.Run("CLI sign-in with the cookie shows the page", func(t *testing.T) {
+		r := begin(cli)
+		resp, page := b.do("GET", r.Url, nil)
+		for _, w := range []string{"You sign in as <strong>alice@example.local</strong>.",
+			`<input type="hidden" name="identity" value="alice@example.local">`, "Continue to LinkKeys",
+			`<form method="post" action="forget"><input type="hidden" name="t" value="` + startToken(r.Url) + `">`} {
+			if resp.StatusCode != http.StatusOK || !strings.Contains(page, w) {
+				t.Fatalf("start page %d: no %q: %s", resp.StatusCode, w, page)
+			}
+		}
+		for _, c := range resp.Cookies() {
+			if strings.HasPrefix(c.Name, "linkchain_login_") {
+				t.Fatalf("binding cookie %+v before the click", c)
+			}
+		}
+		if s := status(r); s != store.LoginPending {
+			t.Fatalf("login %s, want pending", s)
+		}
+		// "Use another identity" shows the empty field.
+		m := anotherRE.FindStringSubmatch(page)
+		if m == nil {
+			t.Fatalf("no link to use another identity: %s", page)
+		}
+		showsPage("another identity", b, public+"/login/"+html.UnescapeString(m[1]), r, "alice@example.local")
+		// A sign-in with another identity replaces the cookie.
+		cb, err := e.d.Authorize(b.start(r.Url, "bob@example.local"), bobID, "bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, page = b.do("GET", cb, nil)
+		code := pageCodeRE.FindString(page)
+		if c := identityCookieOf(resp); resp.StatusCode != http.StatusOK || code == "" || c == nil || c.Value != "bob@example.local" {
+			t.Fatalf("callback %d, identity cookie %+v: %s", resp.StatusCode, c, page)
+		}
+		if got := b.remembered(); got != "bob@example.local" {
+			t.Fatalf("remembered %q", got)
+		}
+	})
+
+	t.Run("choose_identity shows the empty field", func(t *testing.T) {
+		r := begin(choose)
+		showsPage("choose_identity", b, r.Url, r, "bob@example.local")
+		hint := "alice@example.local"
+		_, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: &hint, ReturnUrl: &back, ChooseIdentity: &yes})
+		wantErr(t, "choose_identity with identity_hint", err, 400, "choose_identity: not with an identity_hint")
+	})
+
+	t.Run("remembered domain not allowed", func(t *testing.T) {
+		d := e.browser()
+		hu, _ := url.Parse(e.hs.URL)
+		d.hc.Jar.SetCookies(&url.URL{Scheme: "https", Host: hu.Host, Path: "/login"},
+			[]*http.Cookie{{Name: "linkchain_identity", Value: "mallory@evil.example", Path: "/login", Secure: true}})
+		r := begin(web)
+		showsPage("domain not allowed", d, r.Url, r, "mallory@evil.example")
+		// The cookie stays.
+		if got := d.remembered(); got != "mallory@evil.example" {
+			t.Fatalf("remembered %q", got)
+		}
+	})
+
+	t.Run("forget", func(t *testing.T) {
+		r := begin(cli)
+		tok := startToken(r.Url)
+		for _, h := range [][]string{{}, {"Origin", "https://evil.example"}, {"Origin", public, "Sec-Fetch-Site", "cross-site"}} {
+			resp, page := b.do("POST", public+"/login/forget", url.Values{"t": {tok}}, h...)
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "did not come from the linkchain sign-in page") || identityCookieOf(resp) != nil {
+				t.Fatalf("headers %q: status %d: %s", h, resp.StatusCode, page)
+			}
+		}
+		if got := b.remembered(); got != "bob@example.local" {
+			t.Fatalf("a refused post changed the cookie: remembered %q", got)
+		}
+		resp, page := b.do("POST", public+"/login/forget", url.Values{"t": {tok}}, "Origin", public)
+		c := identityCookieOf(resp)
+		if resp.StatusCode != http.StatusOK || c == nil || c.MaxAge >= 0 || c.Path != "/login" ||
+			!strings.Contains(page, "This device does not remember your identity now.") ||
+			!strings.Contains(page, `<input id="identity" name="identity" value="" required`) || strings.Contains(page, "bob@example.local") {
+			t.Fatalf("forget %d, cookie %+v: %s", resp.StatusCode, c, page)
+		}
+		if got := b.remembered(); got != "" {
+			t.Fatalf("remembered %q after forget", got)
+		}
+		// A web sign-in now shows the page.
+		w := begin(web)
+		showsPage("after forget", b, w.Url, w, "You sign in as")
+		// With a start link that does not work now: a short page, with a
+		// link back to the app.
+		b.start(w.Url, "alice@example.local")
+		resp, page = b.do("POST", public+"/login/forget", url.Values{"t": {startToken(w.Url)}}, "Origin", public)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(page, "<h1>linkchain forgot your identity</h1>") ||
+			!strings.Contains(page, `<a href="`+back+`">Back to app</a>`) {
+			t.Fatalf("forget with a used link %d: %s", resp.StatusCode, page)
+		}
+	})
 }
 
 // The person who signs in gets the code, not the program that started the

@@ -225,6 +225,14 @@ A browser sign-in needs an https proxy at `LINKCHAIN_PUBLIC_URL` that
 forwards to the server. A CLI sign-in is not part of slice 1: a program
 signs in with `begin-login` and `poll-login` (design section 8).
 
+The browser remembers the identity of the last sign-in (the cookie
+`linkchain_identity`). The next web sign-in of an app (with a
+`return_url`) then goes straight to LinkKeys, with no click. A sign-in
+without a `return_url` always shows the start page. To sign in as another
+person, select "Use another identity" on the start page, or start the
+sign-in with `choose_identity: true`. "Forget this identity on this
+device" deletes the cookie (design section 8.1).
+
 ## Move from Magi (slice 2)
 
 The cutover follows design section 12.3, in this order. For the commands

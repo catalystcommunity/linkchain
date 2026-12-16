@@ -31,12 +31,17 @@ ServiceError = {
 ;;; bytes), in base64url without padding. Make a new key pair in memory for
 ;;; each sign-in. With credential_key, poll-login gives the credential only
 ;;; sealed to that key (sealed_credential). A key that is not valid fails
-;;; with an invalid-argument error.
+;;; with an invalid-argument error. choose_identity true: the start page
+;;; always shows, with an empty identity field, also when the browser
+;;; remembers an identity (section 8.1). Use it for "sign in as another
+;;; person". choose_identity true with an identity_hint fails with an
+;;; invalid-argument error.
 BeginLoginRequest = {
   client: text,
   ? identity_hint: text,
   ? return_url: text,
   ? credential_key: text,
+  ? choose_identity: bool,
 }
 BeginLoginResponse = {
   login_id: text,

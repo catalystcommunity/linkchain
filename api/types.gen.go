@@ -12,10 +12,11 @@ type ServiceError struct {
 
 // BeginLoginRequest represents a structured data type
 type BeginLoginRequest struct {
-	Client        string  `json:"client" yaml:"client"`
-	IdentityHint  *string `json:"identity_hint,omitempty" yaml:"identity_hint,omitempty"`
-	ReturnUrl     *string `json:"return_url,omitempty" yaml:"return_url,omitempty"`
-	CredentialKey *string `json:"credential_key,omitempty" yaml:"credential_key,omitempty"`
+	Client         string  `json:"client" yaml:"client"`
+	IdentityHint   *string `json:"identity_hint,omitempty" yaml:"identity_hint,omitempty"`
+	ReturnUrl      *string `json:"return_url,omitempty" yaml:"return_url,omitempty"`
+	CredentialKey  *string `json:"credential_key,omitempty" yaml:"credential_key,omitempty"`
+	ChooseIdentity *bool   `json:"choose_identity,omitempty" yaml:"choose_identity,omitempty"`
 }
 
 // BeginLoginResponse represents a structured data type

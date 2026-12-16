@@ -1,6 +1,6 @@
 // Command linkchain is the linkchain server. It serves GET /healthz and GET
 // /readyz (docs/design.md section 14), the sign-in (section 8): the
-// TokenService at /rpc/, and /login/start and /login/callback, and the key
+// TokenService at /rpc/, and /login/start, /login/forget, and /login/callback, and the key
 // routes /jwks/<audience>.json and /.well-known/jwks.json (section 4.3). Its
 // configuration is the LINKCHAIN_* variables of section 13; secrets come
 // from files.

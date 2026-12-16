@@ -16,10 +16,11 @@ import (
 // through three steps: 1 confirm here, 2 sign in at LinkKeys, 3 back to the
 // app. Each page shows the app, the steps, and what to do now.
 const (
-	pageStart = "start" // the Continue form
-	pageCode  = "code"  // the one-time code for the app
-	pageDone  = "done"  // the app gets the credential by itself
-	pageError = "error" // what happened and what to do
+	pageStart     = "start"     // the Continue form
+	pageCode      = "code"      // the one-time code for the app
+	pageDone      = "done"      // the app gets the credential by itself
+	pageForgotten = "forgotten" // the browser does not remember the identity now
+	pageError     = "error"     // what happened and what to do
 )
 
 // The steps of a sign-in.
@@ -93,6 +94,7 @@ const pageCSS = `:root{color-scheme:light dark;` +
 	`.code code{display:flex;flex-wrap:wrap;gap:0.25rem 0.75rem;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;` +
 	`font-size:1.375rem;line-height:1.4;letter-spacing:0.05em}` +
 	`.actions{display:flex;flex-wrap:wrap;align-items:center;gap:0.75rem}` +
+	`.other{margin:1.25rem 0 0}` +
 	`.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}`
 
 // pageScript is the Copy button of the code page: it copies data-code (the
@@ -131,17 +133,26 @@ var page = template.Must(template.New("p").Parse(`<!doctype html>
 {{- if .ReturnOrigin}}
 <p class="quiet">After you sign in, you go back to <span class="origin">{{.ReturnOrigin}}</span>.</p>
 {{- end}}
+{{- if .Forgotten}}
+<p class="quiet" role="status">This device does not remember your identity now.</p>
+{{- end}}
 {{- if .What}}
 <div class="problem" id="problem" role="alert"><p>{{.What}}</p>{{if .Do}}<p>{{.Do}}</p>{{end}}</div>
 {{- end}}
 <form method="post" action="start"><input type="hidden" name="t" value="{{.Start}}">
 {{- if .Identity}}
 <p>You sign in as <strong>{{.Identity}}</strong>.</p>
+{{- else if .Remembered}}
+<input type="hidden" name="identity" value="{{.Remembered}}">
+<p>You sign in as <strong>{{.Remembered}}</strong>.</p>
 {{- else}}
 <p class="field"><label for="identity">Your LinkKeys identity</label><span class="hint" id="identity-hint">user@domain, or only the domain</span><input id="identity" name="identity" value="{{.Entered}}" required autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="identity-hint{{if .What}} problem{{end}}"{{if .What}} aria-invalid="true"{{end}}></p>
 {{- end}}
 <p class="quiet">Continue only if you started this sign-in in {{.AppName}}. LinkKeys then asks you to confirm who you are.</p>
 <button type="submit" class="btn primary">Continue to LinkKeys</button></form>
+{{- if .Remembered}}
+<form method="post" action="forget"><input type="hidden" name="t" value="{{.Start}}"><p class="actions other"><a href="start?another=1&amp;t={{.Start}}">Use another identity</a><button type="submit" class="btn">Forget this identity on this device</button></p></form>
+{{- end}}
 {{- else if eq .Kind "code"}}
 <h1>Signed in as {{.Name}}</h1>
 <p>Go back to {{.AppName}} and paste this code.</p>
@@ -152,6 +163,12 @@ var page = template.Must(template.New("p").Parse(`<!doctype html>
 {{- else if eq .Kind "done"}}
 <h1>You are signed in</h1>
 <p>You can close this tab. {{.AppName}} has your sign-in.</p>
+{{- else if eq .Kind "forgotten"}}
+<h1>{{.Title}}</h1>
+<p>This device does not remember your LinkKeys identity now. The next sign-in asks for it.</p>
+{{- if .Back}}
+<p><a href="{{.Back}}">Back to {{.AppName}}</a></p>
+{{- end}}
 {{- else}}
 <h1>{{.Title}}</h1>
 <div class="problem"><p>{{.What}}</p>{{if .Detail}}<p class="quiet">{{.Detail}}</p>{{end}}</div>
@@ -166,7 +183,7 @@ var page = template.Must(template.New("p").Parse(`<!doctype html>
 
 // view is the data of a sign-in page.
 type view struct {
-	Kind string // pageStart, pageCode, pageDone, or pageError
+	Kind string // pageStart, pageCode, pageDone, pageForgotten, or pageError
 	Step int    // the current step: stepConfirm, stepLinkKeys, or stepBack
 	// App is the audience name of begin-login.client; "" when the page
 	// does not know the sign-in.
@@ -180,6 +197,11 @@ type view struct {
 	// Start is the start token, Identity the identity of begin-login, and
 	// Entered the identity that the person gave (start page).
 	Start, Identity, Entered string
+	// Remembered is the identity that the browser remembers (the cookie
+	// identityCookie); "" when the page shows the identity field. Forgotten
+	// is true after POST /login/forget (start page).
+	Remembered string
+	Forgotten  bool
 	// Name is the person, Code the one-time code, and Life the time that
 	// the code works (code page).
 	Name, Code, Life string
@@ -339,6 +361,20 @@ func linkKeysFailedPage(app string) view {
 	return problem(stepLinkKeys, app, "LinkKeys could not complete the sign-in",
 		"LinkKeys did not answer, or its answer was not complete.",
 		"Wait a minute, then start the sign-in again in "+view{App: app}.AppName()+".")
+}
+
+// crossSitePage is the page of a form post that did not come from the
+// linkchain origin (sameOrigin).
+func crossSitePage() view {
+	return problem(stepConfirm, "", "This request was refused",
+		"The request did not come from the linkchain sign-in page.",
+		"Open the sign-in link from the app again, and select Continue to LinkKeys on that page.")
+}
+
+// forgottenPage is the end of POST /login/forget when the start link does
+// not work now. return_url gives the link back to the app.
+func forgottenPage(app, returnURL string) view {
+	return view{Kind: pageForgotten, Step: stepConfirm, App: app, Title: "linkchain forgot your identity", Back: backLink(returnURL)}
 }
 
 // pageErr is an error with the page that tells the person about it.
