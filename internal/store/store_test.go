@@ -396,6 +396,33 @@ func TestLoginFlowState(t *testing.T) {
 	}
 }
 
+// choose_identity of begin-login is kept with the login, and stays after a
+// change of status. A login without it gives false.
+func TestLoginChooseIdentity(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	l := newLogin()
+	l.ChooseIdentity = true
+	if err := db.CreateLogin(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.LoginByStart(ctx, l.StartHash)
+	if err != nil || !got.ChooseIdentity {
+		t.Fatalf("by start = %+v, %v", got, err)
+	}
+	if got, err = db.MarkLogin(ctx, l.LoginHash, LoginPending, LoginStarted, LoginChange{CookieHash: Hash("cookie")}); err != nil || !got.ChooseIdentity {
+		t.Fatalf("mark started = %+v, %v", got, err)
+	}
+	other := newLogin()
+	other.LoginHash, other.StartHash = Hash("login-2"), Hash("start-2")
+	if err := db.CreateLogin(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.LoginByID(ctx, other.LoginHash); err != nil || got.ChooseIdentity {
+		t.Fatalf("by id = %+v, %v", got, err)
+	}
+}
+
 // A login that fails after it got its credential keeps no credential.
 func TestFailedLoginDropsCredential(t *testing.T) {
 	db := testDB(t)

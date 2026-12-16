@@ -393,7 +393,7 @@ in slice 1. A client imports only the service that it uses.
 
 | Operation | Input | Output | Caller |
 | --- | --- | --- | --- |
-| `begin-login` | `client` (an audience name), `? identity_hint`, `? return_url`, `? credential_key` | `login_id`, `url`, `expires_ms` | anyone |
+| `begin-login` | `client` (an audience name), `? identity_hint`, `? return_url`, `? credential_key`, `? choose_identity` | `login_id`, `url`, `expires_ms` | anyone |
 | `poll-login` | `login_id`, `? wait_ms`, `? code` | `status`, `? credential`, `? sealed_credential`, `? subject`, `? expires_ms` | the holder of `login_id` |
 | `exchange` | section 5.2 | `token`, `audience`, `subject`, `scope`, `expires_ms` | the holder of a credential |
 | `who-am-i` | none | `subject`, `audience`, `scope`, `expires_ms`, `? name` | any token |
@@ -417,7 +417,7 @@ no compatibility forms).
 `mint` takes no scopes. Scopes come from roles at exchange time. `mint`
 refuses `user:` subjects.
 
-HTTP routes outside the contract: `/login/start`, `/login/callback`,
+HTTP routes outside the contract: `/login/start`, `/login/forget`, `/login/callback`,
 `/jwks/<audience>.json`, `/.well-known/jwks.json`, `/healthz`, `/readyz`.
 
 Names: do not name an operation with a keyword of a client language (for
@@ -462,7 +462,9 @@ linkchain keeps the Magi flow as it is. The binding rules stay:
 - The poller and the browser have different secrets. `login_id` does not
   go to the browser.
 - The start link works one time. The Continue click (or a same-origin
-  form post) is required.
+  form post) is required, with one exception: see "Remembered identity"
+  below. A link alone cannot sign a person in, but a web or app sign-in
+  with a known and allowed identity goes straight to LinkKeys.
 - A random cookie binds the browser to the callback. linkchain keeps only
   hashes of `login_id`, the start token, `lk_state`, and the cookie.
 - `poll-login` gives the credential one time, with a one-time code. The
@@ -497,6 +499,58 @@ Sealed delivery of the credential:
   The web and Android clients do not send a key yet.
 - The seal is only for the credential of `poll-login`. `exchange` and
   the token formats do not change.
+
+Remembered identity:
+
+- Why: a person wants one click in the app, not the start page each
+  time. When LinkKeys has a session already, the sign-in is then almost
+  immediate.
+- linkchain has no sign-in session of its own. The one session stays at
+  LinkKeys. linkchain remembers only the identity to send the browser to.
+  That is a hint, not a secret.
+- After a successful `/login/callback`, linkchain sets the cookie
+  `linkchain_identity` on its origin. The value is the identity that
+  signed in (`user@domain`). The cookie is `HttpOnly`, `Secure`,
+  `SameSite=Lax`, and `Path=/login`. It stays for 400 days. A new sign-in
+  with another identity replaces it. The cookie has no authority: it only
+  fills in the identity.
+- `GET /login/start` goes straight to LinkKeys, with no click, only when
+  all of these are true:
+  - The login has a `return_url` (a web or app sign-in).
+  - The identity is known: the `identity_hint` of `begin-login`, or the
+    remembered identity.
+  - The identity domain is in `allowed_domains` of the audience.
+  - `begin-login` did not set `choose_identity`.
+
+  Then the GET does the same work as `POST /login/start`: it marks the
+  start link used, sets the binding cookie, signs the LinkKeys request,
+  and redirects with 303. The two routes use one code path.
+- This does not open a login CSRF. The binding cookie goes to the
+  browser that opened the start link, so only that browser can complete
+  the callback. The code goes only to the `return_url`, which is a
+  redirect of the audience. Only the client that began the login has
+  `login_id`, and `poll-login` needs `login_id` and the code.
+- A login without a `return_url` (a CLI or device sign-in) always shows
+  the start page and needs the click. The person copies the code from
+  the page. A link from another person must not get a code shown to this
+  person without a click.
+- When the start page shows and the browser remembers an identity, the
+  page shows the identity. The form sends it. The page also has the link
+  "Use another identity", which shows the empty identity field, and the
+  button "Forget this identity on this device".
+- `POST /login/forget` deletes the cookie. It has the same-origin check of
+  `POST /login/start`. Then it shows the start page again. When the start
+  link does not work now, it shows a short page that says that linkchain
+  forgot the identity, with a link back to the app when the login has a
+  `return_url`.
+- `choose_identity: true` in `begin-login`: the start page always shows,
+  with an empty identity field. linkchain does not use the cookie. Use it
+  to sign in as another person (tests, a shared computer).
+  `choose_identity` with an `identity_hint` is an invalid-argument error
+  (400).
+- When the domain of the remembered identity is not in `allowed_domains`
+  of the audience, linkchain does not use the cookie and shows the page.
+  It does not delete the cookie: another audience can allow the domain.
 
 ### 8.2 Origins
 

@@ -653,7 +653,7 @@ func csilEncBeginLoginRequest(csilV BeginLoginRequest, csilDepth int) (cborValue
 	if csilDepth > csilEncDepthLimit {
 		return nil, fmt.Errorf("csil cbor: nesting limit exceeded")
 	}
-	csilEntries := make(cborMap, 0, 4)
+	csilEntries := make(cborMap, 0, 5)
 	csilEntries = append(csilEntries, cborEntry{cborText("client"), cborText(csilV.Client)})
 	if csilV.ReturnUrl != nil {
 		csilEntries = append(csilEntries, cborEntry{cborText("return_url"), cborText((*csilV.ReturnUrl))})
@@ -663,6 +663,9 @@ func csilEncBeginLoginRequest(csilV BeginLoginRequest, csilDepth int) (cborValue
 	}
 	if csilV.CredentialKey != nil {
 		csilEntries = append(csilEntries, cborEntry{cborText("credential_key"), cborText((*csilV.CredentialKey))})
+	}
+	if csilV.ChooseIdentity != nil {
+		csilEntries = append(csilEntries, cborEntry{cborText("choose_identity"), cborBool((*csilV.ChooseIdentity))})
 	}
 	return csilEntries, nil
 }
@@ -701,6 +704,13 @@ func csilDecBeginLoginRequest(csilRoot cborValue) (BeginLoginRequest, error) {
 			return csilOut, csilErr
 		}
 		csilOut.CredentialKey = &csilVal
+	}
+	if csilField, csilOk := cborMapGet(csilRoot, "choose_identity"); csilOk {
+		csilVal, csilErr := (cborAsBool)(csilField)
+		if csilErr != nil {
+			return csilOut, csilErr
+		}
+		csilOut.ChooseIdentity = &csilVal
 	}
 	return csilOut, nil
 }

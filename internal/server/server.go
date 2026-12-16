@@ -14,16 +14,23 @@
 //     on the linkchain public origin that carries a different one-time
 //     start token.
 //  2. GET /login/start shows the identity and the client. The person
-//     continues with one click, so a link alone cannot sign a person in.
-//     POST /login/start (same origin only) works one time: it sets a random
+//     continues with one click. A link alone cannot sign a person in, with
+//     one exception: a web or app sign-in (with a return_url) goes
+//     straight to LinkKeys when the identity is known (the identity hint,
+//     or the identity that the browser remembers), its domain is allowed,
+//     and begin-login did not set choose_identity. Then the code goes only
+//     to the return_url of the audience (startPage). POST /login/start
+//     (same origin only), or that GET, works one time: it sets a random
 //     browser-binding cookie, keeps its hash, signs the LinkKeys request,
 //     keeps the identity domain and the nonce of that request, and
-//     redirects to the IDP.
+//     redirects to the IDP (toLinkKeys).
 //  3. GET /login/callback takes the login by lk_state one time, requires
 //     the binding cookie of the browser that continued at step 2, and
 //     verifies the assertion with the domain and the nonce of step 2. Then
 //     it makes the session and the credential, and gives a one-time code to
-//     the browser only.
+//     the browser only. It sets the cookie linkchain_identity with the
+//     identity that signed in: a hint for the next start, not a secret and
+//     not a session. POST /login/forget deletes it.
 //  4. poll-login (anonymous) with login_id and the code gives the
 //     credential one time. When begin-login had a credential_key (an
 //     ML-KEM-768 encapsulation key of the client), it gives the credential
@@ -238,6 +245,10 @@ func (s *Service) BeginLogin(ctx context.Context, req api.BeginLoginRequest) (ap
 		}
 		identity = identityText(id)
 	}
+	choose := req.ChooseIdentity != nil && *req.ChooseIdentity
+	if choose && identity != "" {
+		return api.BeginLoginResponse{}, rpc.Invalid("choose_identity: not with an identity_hint")
+	}
 	returnURL := ""
 	if req.ReturnUrl != nil && *req.ReturnUrl != "" {
 		if returnURL, err = checkReturnURL(*req.ReturnUrl, aud.RedirectURIs); err != nil {
@@ -256,7 +267,7 @@ func (s *Service) BeginLogin(ctx context.Context, req api.BeginLoginRequest) (ap
 	err = s.cfg.DB.CreateLogin(ctx, store.Login{
 		LoginHash: store.Hash(loginID), StartHash: store.Hash(start), Client: aud.Name, ReturnURL: returnURL,
 		Identity: identity, Status: store.LoginPending, CreatedMs: now.UnixMilli(), ExpiresMs: exp.UnixMilli(),
-		CredentialKey: credentialKey,
+		CredentialKey: credentialKey, ChooseIdentity: choose,
 	})
 	if err != nil {
 		return api.BeginLoginResponse{}, err

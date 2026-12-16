@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,9 +21,9 @@ import (
 )
 
 // Handler gives the routes of linkchain: the TokenService and the
-// AdminService at /rpc/, /login/start and /login/callback, and the key
-// routes GET /jwks/<audience>.json and GET /.well-known/jwks.json. Each
-// request has a body of at most MaxBody bytes.
+// AdminService at /rpc/, /login/start, /login/forget, and /login/callback,
+// and the key routes GET /jwks/<audience>.json and GET
+// /.well-known/jwks.json. Each request has a body of at most MaxBody bytes.
 func (s *Service) Handler() http.Handler {
 	rs := &rpc.Server{
 		Verifier: verifier{s},
@@ -37,6 +38,7 @@ func (s *Service) Handler() http.Handler {
 	m.Handle("/rpc/", s.cors(rs))
 	m.HandleFunc("GET /login/start", s.startPage)
 	m.HandleFunc("POST /login/start", s.startPost)
+	m.HandleFunc("POST /login/forget", s.forget)
 	m.HandleFunc("GET /login/callback", s.callback)
 	m.HandleFunc("GET /jwks/{file}", s.audienceJWKS)
 	m.HandleFunc("GET /.well-known/jwks.json", s.wellKnownJWKS)
@@ -176,7 +178,68 @@ func (s *Service) startPage(w http.ResponseWriter, r *http.Request) {
 		render(w, http.StatusGone, v)
 		return
 	}
-	render(w, http.StatusOK, startView(t, l))
+	v := startView(t, l)
+	if !l.ChooseIdentity {
+		aud, err := s.cfg.DB.GetAudience(r.Context(), l.Client)
+		if err != nil {
+			render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, l.Client))
+			return
+		}
+		// "Use another identity" (another=1) shows the empty field.
+		if l.Identity == "" && !r.URL.Query().Has("another") {
+			v.Remembered = rememberedIdentity(r, aud.AllowedDomains)
+		}
+		// A web or app sign-in with a known and allowed identity goes
+		// straight to LinkKeys, with no click. This does not open a login
+		// CSRF: the binding cookie goes to the browser that opened the
+		// start link, so only that browser can complete the callback, and
+		// the code goes only to the return_url, a redirect of the audience
+		// that begin-login checked. Only the client that began the login
+		// holds login_id, and poll-login needs login_id and the code. A
+		// sign-in with no return_url (CLI or device) shows the code to the
+		// person to copy: a link from another person must not get that code
+		// without a click here, so it always shows the page.
+		id, err := linkkeys.ParseIdentity(cmp.Or(l.Identity, v.Remembered))
+		if l.ReturnURL != "" && err == nil && slices.Contains(aud.AllowedDomains, id.Domain) {
+			s.toLinkKeys(w, r, l, id)
+			return
+		}
+	}
+	render(w, http.StatusOK, v)
+}
+
+// identityCookie is the cookie of the identity that last signed in in this
+// browser (user@domain). It has no authority: it only fills in the
+// identity of the start. The one sign-in session stays at LinkKeys.
+const identityCookie = "linkchain_identity"
+
+// identityCookieAge is the life of identityCookie: about 400 days, the
+// longest that browsers keep a cookie.
+const identityCookieAge = 400 * 24 * 60 * 60
+
+// setIdentityCookie sets identityCookie to value; an empty value deletes it.
+func setIdentityCookie(w http.ResponseWriter, value string) {
+	age := identityCookieAge
+	if value == "" {
+		age = -1
+	}
+	http.SetCookie(w, &http.Cookie{Name: identityCookie, Value: value, Path: "/login", MaxAge: age,
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+}
+
+// rememberedIdentity gives the identity of identityCookie when it is valid
+// and its domain is in allowed; "" otherwise. A cookie of a domain that is
+// not allowed stays: another audience can allow it.
+func rememberedIdentity(r *http.Request, allowed []string) string {
+	c, err := r.Cookie(identityCookie)
+	if err != nil {
+		return ""
+	}
+	id, err := linkkeys.ParseIdentity(c.Value)
+	if err != nil || !slices.Contains(allowed, id.Domain) {
+		return ""
+	}
+	return identityText(id)
 }
 
 // goneLink gives the page of a start link that was used or expired.
@@ -211,9 +274,7 @@ func cookieName(stateHash string) string { return "linkchain_login_" + stateHash
 
 func (s *Service) startPost(w http.ResponseWriter, r *http.Request) {
 	if !s.sameOrigin(r) {
-		render(w, http.StatusForbidden, problem(stepConfirm, "", "This request was refused",
-			"The request did not come from the linkchain sign-in page.",
-			"Open the sign-in link from the app again, and select Continue to LinkKeys on that page."))
+		render(w, http.StatusForbidden, crossSitePage())
 		return
 	}
 	ctx := r.Context()
@@ -231,7 +292,6 @@ func (s *Service) startPost(w http.ResponseWriter, r *http.Request) {
 		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, ""))
 		return
 	}
-	now := s.now()
 	if v, gone := s.goneLink(l); gone {
 		render(w, http.StatusGone, v)
 		return
@@ -261,15 +321,51 @@ func (s *Service) startPost(w http.ResponseWriter, r *http.Request) {
 		render(w, http.StatusForbidden, again)
 		return
 	}
+	s.toLinkKeys(w, r, l, id)
+}
+
+// forget serves POST /login/forget (same origin only): it deletes the
+// remembered identity of this browser. Then it shows the start page again,
+// with the empty identity field, when the start link t still works, and
+// otherwise a short page.
+func (s *Service) forget(w http.ResponseWriter, r *http.Request) {
+	if !s.sameOrigin(r) {
+		render(w, http.StatusForbidden, crossSitePage())
+		return
+	}
+	setIdentityCookie(w, "")
+	t := r.PostFormValue("t")
+	var l store.Login
+	if startRE.MatchString(t) {
+		var err error
+		if l, err = s.cfg.DB.LoginByStart(r.Context(), store.Hash(t)); err == nil {
+			if _, gone := s.goneLink(l); !gone {
+				v := startView(t, l)
+				v.Forgotten = true
+				render(w, http.StatusOK, v)
+				return
+			}
+		}
+	}
+	render(w, http.StatusOK, forgottenPage(l.Client, l.ReturnURL))
+}
+
+// toLinkKeys continues the pending login l with the checked identity id:
+// it marks the start link used, sets the binding cookie, signs the LinkKeys
+// request, and redirects to the IDP. POST /login/start and the GET with no
+// click (startPage) both use it.
+func (s *Service) toLinkKeys(w http.ResponseWriter, r *http.Request, l store.Login, id linkkeys.Identity) {
+	ctx, app := r.Context(), l.Client
+	now := s.now()
 	// The start link works one time: from here on, it is used.
 	binding := randomToken()
-	l, err = s.cfg.DB.MarkLogin(ctx, l.LoginHash, store.LoginPending, store.LoginStarted, store.LoginChange{CookieHash: store.Hash(binding)})
+	l, err := s.cfg.DB.MarkLogin(ctx, l.LoginHash, store.LoginPending, store.LoginStarted, store.LoginChange{CookieHash: store.Hash(binding)})
 	if errors.Is(err, store.ErrNotFound) {
-		render(w, http.StatusGone, linkUsedPage(again.App))
+		render(w, http.StatusGone, linkUsedPage(app))
 		return
 	}
 	if err != nil {
-		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, again.App))
+		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, app))
 		return
 	}
 	idpURL, p, err := s.cfg.LinkKeys.Begin(ctx, id, s.cfg.PublicURL+"/login/callback")
@@ -384,6 +480,11 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log().Info("sign-in", "sub", subject, "client", l.Client, "sid", sess.SID, "user_id", v.UserID, "domain", v.Domain)
+	// Remember the identity for the next start in this browser. A sign-in
+	// with another identity replaces it.
+	if id, err := linkkeys.ParseIdentity(v.Handle + "@" + v.Domain); err == nil {
+		setIdentityCookie(w, identityText(id))
+	}
 	if l.ReturnURL != "" {
 		// Same tab: the client page polls with its login_id and the code.
 		u, _ := url.Parse(l.ReturnURL)
