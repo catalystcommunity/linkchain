@@ -25,7 +25,10 @@
 //     it makes the session and the credential, and gives a one-time code to
 //     the browser only.
 //  4. poll-login (anonymous) with login_id and the code gives the
-//     credential one time.
+//     credential one time. When begin-login had a credential_key (an
+//     ML-KEM-768 encapsulation key of the client), it gives the credential
+//     only sealed to that key (sealCredential): a TLS end in front of
+//     linkchain, such as a proxy or its logs, does not see it.
 //
 // The poller and the browser never share a secret: login_id never goes to
 // the browser, and lk_state and the cookie never go to the poller. A
@@ -36,7 +39,10 @@ package server
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -238,17 +244,72 @@ func (s *Service) BeginLogin(ctx context.Context, req api.BeginLoginRequest) (ap
 			return api.BeginLoginResponse{}, rpc.Invalid("return_url: %v", err)
 		}
 	}
+	credentialKey := ""
+	if req.CredentialKey != nil {
+		if err := checkCredentialKey(*req.CredentialKey); err != nil {
+			return api.BeginLoginResponse{}, rpc.Invalid("credential_key: %v", err)
+		}
+		credentialKey = *req.CredentialKey
+	}
 	loginID, start := "lgn_"+randomToken(), "lst_"+randomToken()
 	exp := now.Add(LoginTTL)
 	err = s.cfg.DB.CreateLogin(ctx, store.Login{
 		LoginHash: store.Hash(loginID), StartHash: store.Hash(start), Client: aud.Name, ReturnURL: returnURL,
 		Identity: identity, Status: store.LoginPending, CreatedMs: now.UnixMilli(), ExpiresMs: exp.UnixMilli(),
+		CredentialKey: credentialKey,
 	})
 	if err != nil {
 		return api.BeginLoginResponse{}, err
 	}
 	s.log().Info("sign-in started", "client", aud.Name, "ip", ip.String())
 	return api.BeginLoginResponse{LoginId: loginID, Url: s.cfg.PublicURL + "/login/start?t=" + start, ExpiresMs: uint64(exp.UnixMilli())}, nil
+}
+
+// SealedCredentialAD is the additional data of the AES-256-GCM seal of a
+// sealed_credential.
+const SealedCredentialAD = "linkchain sealed credential v1"
+
+// checkCredentialKey checks the credential_key of begin-login: an
+// ML-KEM-768 encapsulation key in base64url without padding.
+func checkCredentialKey(key string) error {
+	b, err := base64.RawURLEncoding.Strict().DecodeString(key)
+	if err != nil {
+		return errors.New("not base64url without padding")
+	}
+	if _, err := mlkem.NewEncapsulationKey768(b); err != nil {
+		return errors.New("not an ML-KEM-768 encapsulation key")
+	}
+	return nil
+}
+
+// sealCredential seals credential to the credential_key key of begin-login.
+// It gives base64url without padding of the ML-KEM-768 ciphertext, the
+// AES-256-GCM nonce, and the credential sealed with AES-256-GCM. The AES
+// key is the 32-byte ML-KEM shared secret; the additional data is
+// SealedCredentialAD.
+func sealCredential(key, credential string) (string, error) {
+	b, err := base64.RawURLEncoding.Strict().DecodeString(key)
+	if err != nil {
+		return "", fmt.Errorf("credential key: %w", err)
+	}
+	ek, err := mlkem.NewEncapsulationKey768(b)
+	if err != nil {
+		return "", fmt.Errorf("credential key: %w", err)
+	}
+	secret, ciphertext := ek.Encapsulate()
+	block, err := aes.NewCipher(secret)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	rand.Read(nonce)
+	out := append(ciphertext, nonce...)
+	out = gcm.Seal(out, nonce, []byte(credential), []byte(SealedCredentialAD))
+	return base64.RawURLEncoding.EncodeToString(out), nil
 }
 
 // identityText is the stored form of an identity hint: "user@domain" or
@@ -381,11 +442,32 @@ func (s *Service) pollResult(ctx context.Context, l store.Login, code *string) (
 		if err != nil {
 			return api.PollLoginResponse{}, true, err
 		}
-		s.log().Info("credential delivered", "sub", l.Subject, "client", l.Client, "sid", l.SID)
-		return api.PollLoginResponse{Status: "complete", Credential: &credential, Subject: ptr(l.Subject),
-			ExpiresMs: ptr(uint64(pc.Exp) * 1000)}, true, nil
+		resp := api.PollLoginResponse{Status: "complete", Credential: &credential, Subject: ptr(l.Subject),
+			ExpiresMs: ptr(uint64(pc.Exp) * 1000)}
+		if l.CredentialKey != "" {
+			// The key of begin-login never changes, so the login read before
+			// the take has it. The plain credential never goes out.
+			sealed, err := sealCredential(l.CredentialKey, credential)
+			if err != nil {
+				// The credential left the database and was not delivered:
+				// its session ends, so it never works.
+				if eerr := s.cfg.DB.EndSession(ctx, l.SID, s.now().UnixMilli()); eerr != nil {
+					s.log().Error("end session", "err", eerr)
+				}
+				return api.PollLoginResponse{}, true, err
+			}
+			resp.Credential, resp.SealedCredential = nil, &sealed
+		}
+		s.log().Info("credential delivered", "sub", l.Subject, "client", l.Client, "sid", l.SID, "sealed", l.CredentialKey != "")
+		return resp, true, nil
 	}
-	if s.now().UnixMilli() >= l.ExpiresMs {
+	if now := s.now().UnixMilli(); now >= l.ExpiresMs {
+		// The credential key of an expired login leaves the database.
+		if l.CredentialKey != "" {
+			if err := s.cfg.DB.ExpireLogin(ctx, l.LoginHash, now); err != nil {
+				return api.PollLoginResponse{}, true, err
+			}
+		}
 		return api.PollLoginResponse{Status: "failed"}, true, nil
 	}
 	return api.PollLoginResponse{}, false, nil

@@ -653,13 +653,16 @@ func csilEncBeginLoginRequest(csilV BeginLoginRequest, csilDepth int) (cborValue
 	if csilDepth > csilEncDepthLimit {
 		return nil, fmt.Errorf("csil cbor: nesting limit exceeded")
 	}
-	csilEntries := make(cborMap, 0, 3)
+	csilEntries := make(cborMap, 0, 4)
 	csilEntries = append(csilEntries, cborEntry{cborText("client"), cborText(csilV.Client)})
 	if csilV.ReturnUrl != nil {
 		csilEntries = append(csilEntries, cborEntry{cborText("return_url"), cborText((*csilV.ReturnUrl))})
 	}
 	if csilV.IdentityHint != nil {
 		csilEntries = append(csilEntries, cborEntry{cborText("identity_hint"), cborText((*csilV.IdentityHint))})
+	}
+	if csilV.CredentialKey != nil {
+		csilEntries = append(csilEntries, cborEntry{cborText("credential_key"), cborText((*csilV.CredentialKey))})
 	}
 	return csilEntries, nil
 }
@@ -691,6 +694,13 @@ func csilDecBeginLoginRequest(csilRoot cborValue) (BeginLoginRequest, error) {
 			return csilOut, csilErr
 		}
 		csilOut.ReturnUrl = &csilVal
+	}
+	if csilField, csilOk := cborMapGet(csilRoot, "credential_key"); csilOk {
+		csilVal, csilErr := (cborAsText)(csilField)
+		if csilErr != nil {
+			return csilOut, csilErr
+		}
+		csilOut.CredentialKey = &csilVal
 	}
 	return csilOut, nil
 }
@@ -843,7 +853,7 @@ func csilEncPollLoginResponse(csilV PollLoginResponse, csilDepth int) (cborValue
 	if csilDepth > csilEncDepthLimit {
 		return nil, fmt.Errorf("csil cbor: nesting limit exceeded")
 	}
-	csilEntries := make(cborMap, 0, 4)
+	csilEntries := make(cborMap, 0, 5)
 	csilEntries = append(csilEntries, cborEntry{cborText("status"), cborText(csilV.Status)})
 	if csilV.Subject != nil {
 		csilEntries = append(csilEntries, cborEntry{cborText("subject"), cborText((*csilV.Subject))})
@@ -853,6 +863,9 @@ func csilEncPollLoginResponse(csilV PollLoginResponse, csilDepth int) (cborValue
 	}
 	if csilV.ExpiresMs != nil {
 		csilEntries = append(csilEntries, cborEntry{cborText("expires_ms"), cborUint((*csilV.ExpiresMs))})
+	}
+	if csilV.SealedCredential != nil {
+		csilEntries = append(csilEntries, cborEntry{cborText("sealed_credential"), cborText((*csilV.SealedCredential))})
 	}
 	return csilEntries, nil
 }
@@ -877,6 +890,13 @@ func csilDecPollLoginResponse(csilRoot cborValue) (PollLoginResponse, error) {
 			return csilOut, csilErr
 		}
 		csilOut.Credential = &csilVal
+	}
+	if csilField, csilOk := cborMapGet(csilRoot, "sealed_credential"); csilOk {
+		csilVal, csilErr := (cborAsText)(csilField)
+		if csilErr != nil {
+			return csilOut, csilErr
+		}
+		csilOut.SealedCredential = &csilVal
 	}
 	if csilField, csilOk := cborMapGet(csilRoot, "subject"); csilOk {
 		csilVal, csilErr := (cborAsText)(csilField)

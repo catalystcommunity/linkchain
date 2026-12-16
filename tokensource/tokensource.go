@@ -23,6 +23,10 @@
 // and Token give the error of the renewal, which is tried again after
 // RefusedRetry or FailedRetry.
 //
+// OpenSealedCredential opens the sealed_credential of poll-login: the
+// credential sealed to the one-time ML-KEM-768 key of begin-login
+// (docs/design.md section 8.1).
+//
 // The calls use the generated client of the contract (package api of
 // linkchain) over HTTPS (http only for 127.0.0.1, ::1, or localhost, in
 // tests). A Source is safe for concurrent use.

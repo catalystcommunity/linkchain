@@ -424,6 +424,93 @@ func TestFailedLoginDropsCredential(t *testing.T) {
 	}
 }
 
+// The credential key of begin-login stays with the login until the login
+// is delivered, fails, or expires; then it leaves the database.
+func TestCredentialKeyLeaves(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	storedKey := func(h string) *string {
+		t.Helper()
+		var k *string
+		if err := db.pool.QueryRow(ctx, "SELECT credential_key FROM logins WHERE login_hash = $1", h).Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	create := func(id, status string) Login {
+		t.Helper()
+		l := newLogin()
+		l.LoginHash, l.StartHash, l.Status, l.CredentialKey = Hash(id), Hash("start-"+id), status, "the-key-"+id
+		if err := db.CreateLogin(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.LoginByID(ctx, l.LoginHash)
+		if err != nil || got.CredentialKey != l.CredentialKey {
+			t.Fatalf("by id = %+v, %v; want the key %q", got, err, l.CredentialKey)
+		}
+		return l
+	}
+
+	// A login with no key stores NULL.
+	none := newLogin()
+	if err := db.CreateLogin(ctx, none); err != nil {
+		t.Fatal(err)
+	}
+	if k := storedKey(none.LoginHash); k != nil {
+		t.Fatalf("a login with no key stores %q", *k)
+	}
+
+	// Delivered: the take removes the key.
+	l := create("delivered", LoginComplete)
+	if _, err := db.MarkLogin(ctx, l.LoginHash, LoginComplete, LoginComplete,
+		LoginChange{Credential: "cred", CodeHash: Hash("code")}); err != nil {
+		t.Fatal(err)
+	}
+	if k := storedKey(l.LoginHash); k == nil || *k != l.CredentialKey {
+		t.Fatalf("a complete login lost its key before the take: %v", k)
+	}
+	if c, err := db.TakeCredential(ctx, l.LoginHash, Hash("code")); err != nil || c != "cred" {
+		t.Fatalf("take = %q, %v", c, err)
+	}
+	if k := storedKey(l.LoginHash); k != nil {
+		t.Fatalf("a delivered login keeps its key %q", *k)
+	}
+
+	// Failed: the move to failed removes the key; another move keeps it.
+	l = create("failed", LoginPending)
+	if _, err := db.MarkLogin(ctx, l.LoginHash, LoginPending, LoginStarted, LoginChange{CookieHash: Hash("c")}); err != nil {
+		t.Fatal(err)
+	}
+	if k := storedKey(l.LoginHash); k == nil || *k != l.CredentialKey {
+		t.Fatalf("a started login lost its key: %v", k)
+	}
+	if _, err := db.MarkLogin(ctx, l.LoginHash, LoginStarted, LoginFailed, LoginChange{}); err != nil {
+		t.Fatal(err)
+	}
+	if k := storedKey(l.LoginHash); k != nil {
+		t.Fatalf("a failed login keeps its key %q", *k)
+	}
+
+	// Expired: ExpireLogin removes the key at expires_ms, not before, and
+	// does not change the status.
+	l = create("expired", LoginPending)
+	if err := db.ExpireLogin(ctx, l.LoginHash, l.ExpiresMs-1); err != nil {
+		t.Fatal(err)
+	}
+	if k := storedKey(l.LoginHash); k == nil || *k != l.CredentialKey {
+		t.Fatalf("ExpireLogin before the expiry removed the key: %v", k)
+	}
+	if err := db.ExpireLogin(ctx, l.LoginHash, l.ExpiresMs); err != nil {
+		t.Fatal(err)
+	}
+	if k := storedKey(l.LoginHash); k != nil {
+		t.Fatalf("an expired login keeps its key %q", *k)
+	}
+	if got, _ := db.LoginByID(ctx, l.LoginHash); got.Status != LoginPending || got.CredentialKey != "" {
+		t.Fatalf("expired login = %+v", got)
+	}
+}
+
 // Two takes at the same time: exactly one gets the credential.
 func TestTakeCredentialConcurrent(t *testing.T) {
 	db := testDB(t)

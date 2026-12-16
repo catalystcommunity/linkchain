@@ -3,6 +3,8 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/mlkem"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -306,7 +308,7 @@ func (e env) signIn() api.PollLoginResponse {
 		e.t.Fatalf("callback %d: %s", resp.StatusCode, page)
 	}
 	p := e.pollCode(r.LoginId, 0, code)
-	if p.Status != "complete" || p.Credential == nil {
+	if p.Status != "complete" || p.Credential == nil || p.SealedCredential != nil {
 		e.t.Fatalf("poll = %+v", p)
 	}
 	return p
@@ -375,8 +377,9 @@ func TestLoginSuccessAndCredentialOnce(t *testing.T) {
 	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'nonce-") {
 		t.Fatalf("csp = %q", csp)
 	}
+	// No credential_key at begin-login: the credential comes in plain text.
 	p := e.pollCode(r.LoginId, 0, code)
-	if p.Status != "complete" || p.Credential == nil || str(p.Subject) != alice {
+	if p.Status != "complete" || p.Credential == nil || p.SealedCredential != nil || str(p.Subject) != alice {
 		t.Fatalf("poll = %+v", p)
 	}
 	if again := e.pollCode(r.LoginId, 0, code); again.Status != "complete" || again.Credential != nil {
@@ -897,6 +900,115 @@ func TestCodeExpires(t *testing.T) {
 	}
 	if !strings.Contains(e.logs.String(), `"msg":"sign-in refused","code":"code_expired","sub":"user:`+aliceID+`@example.local"`) {
 		t.Fatalf("no log line of the expired code: %s", e.logs.String())
+	}
+}
+
+// credentialKey gives the credential_key of a new ML-KEM-768 key pair.
+func credentialKey(t *testing.T) string {
+	t.Helper()
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(dk.EncapsulationKey().Bytes())
+}
+
+// begin-login refuses a credential_key that is not an ML-KEM-768
+// encapsulation key in base64url without padding. A good key stays with the
+// login until the login is delivered, fails, or expires; with it, poll-login
+// gives only sealed_credential. (The tokensource module opens it.)
+func TestCredentialKey(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	defer e.offset.Store(0)
+	hint := "alice@example.local"
+	begin := func(key string) (api.BeginLoginResponse, error) {
+		return e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client, IdentityHint: &hint, CredentialKey: &key})
+	}
+	key := credentialKey(t)
+	raw, _ := base64.RawURLEncoding.DecodeString(key)
+	for name, tc := range map[string]struct{ key, text string }{
+		"empty":           {"", "credential_key: not an ML-KEM-768 encapsulation key"},
+		"padded":          {key + "=", "credential_key: not base64url without padding"},
+		"not url":         {"+" + key[1:], "credential_key: not base64url without padding"},
+		"short":           {base64.RawURLEncoding.EncodeToString(raw[:len(raw)-1]), "credential_key: not an ML-KEM-768 encapsulation key"},
+		"bad coefficient": {base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xff}, len(raw))), "credential_key: not an ML-KEM-768 encapsulation key"},
+	} {
+		_, err := begin(tc.key)
+		wantErr(t, name, err, 400, tc.text)
+	}
+	login := func(id string) store.Login {
+		t.Helper()
+		l, err := e.db.LoginByID(ctx, store.Hash(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+
+	// The key stays with the login, and leaves the database at the expiry.
+	r, err := begin(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := login(r.LoginId); l.CredentialKey != key {
+		t.Fatalf("stored key %q, want %q", l.CredentialKey, key)
+	}
+	e.offset.Store(int64(r.ExpiresMs) - time.Now().UnixMilli())
+	if p := e.poll(r.LoginId, 0); p.Status != "failed" || p.Credential != nil || p.SealedCredential != nil {
+		t.Fatalf("poll after the expiry = %+v", p)
+	}
+	if l := login(r.LoginId); l.CredentialKey != "" {
+		t.Fatalf("an expired login keeps its credential key")
+	}
+	e.offset.Store(0)
+
+	// A failed login keeps no key.
+	r, err = begin(credentialKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.login(e.browser(), r, aliceID, "Alice")
+	if p := e.pollCode(r.LoginId, 0, "lcd_"+strings.Repeat("A", 43)); p.Status != "failed" || p.SealedCredential != nil {
+		t.Fatalf("wrong code = %+v", p)
+	}
+	if l := login(r.LoginId); l.Status != store.LoginFailed || l.CredentialKey != "" {
+		t.Fatalf("a failed login keeps its credential key: %+v", l)
+	}
+
+	// The delivery gives only the sealed credential, one time, and the key
+	// leaves the database.
+	key = credentialKey(t)
+	r, err = begin(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, resp, page := e.login(e.browser(), r, aliceID, "Alice")
+	code := pageCodeRE.FindString(page)
+	if resp.StatusCode != 200 || code == "" {
+		t.Fatalf("callback %d: %s", resp.StatusCode, page)
+	}
+	if p := e.poll(r.LoginId, 0); p.Status != "needs_code" || p.Credential != nil || p.SealedCredential != nil {
+		t.Fatalf("poll without code = %+v", p)
+	}
+	p := e.pollCode(r.LoginId, 0, code)
+	if p.Status != "complete" || p.Credential != nil || p.SealedCredential == nil || p.ExpiresMs == nil ||
+		str(p.Subject) != "user:"+aliceID+"@example.local" {
+		t.Fatalf("poll = %+v", p)
+	}
+	sealed, err := base64.RawURLEncoding.Strict().DecodeString(*p.SealedCredential)
+	if err != nil || len(sealed) <= mlkem.CiphertextSize768+12+16 {
+		t.Fatalf("sealed_credential of %d bytes, %v", len(sealed), err)
+	}
+	if l := login(r.LoginId); l.Status != store.LoginDelivered || l.CredentialKey != "" {
+		t.Fatalf("a delivered login keeps its credential key: %+v", l)
+	}
+	if again := e.pollCode(r.LoginId, 0, code); again.Status != "complete" || again.Credential != nil || again.SealedCredential != nil {
+		t.Fatalf("second poll = %+v", again)
+	}
+	if !strings.Contains(e.logs.String(), `"msg":"credential delivered","sub":"user:`+aliceID+`@example.local","client":"app"`) ||
+		strings.Contains(e.logs.String(), *p.SealedCredential) {
+		t.Fatalf("log of the delivery: %s", e.logs.String())
 	}
 }
 
