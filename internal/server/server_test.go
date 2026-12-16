@@ -1079,6 +1079,52 @@ func TestRememberedIdentity(t *testing.T) {
 	})
 }
 
+// The identity cookie holds the identity of the LinkKeys request, not the
+// handle claim: the handle is only a display name. A missing handle, a
+// handle that is a display name, and a handle that is another name all
+// give the identity that the person gave at the start.
+func TestRememberedIdentityNotHandle(t *testing.T) {
+	e := setup(t)
+	back := appSite + "/done"
+	cases := []struct{ entered, handle, want string }{
+		{"alice@example.local", "", "alice@example.local"},
+		{"alice@example.local", "Alice Smith", "alice@example.local"},
+		{"alice@example.local", "Bobby", "alice@example.local"},
+		{"Example.Local", "Alice", "example.local"},
+	}
+	for _, c := range cases {
+		b := e.browser()
+		r, err := e.client("").BeginLogin(context.Background(), api.BeginLoginRequest{Client: client, ReturnUrl: &back})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cb, err := e.d.Authorize(b.start(r.Url, c.entered), aliceID, c.handle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, page := b.do("GET", cb, nil)
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("handle %q: callback %d: %s", c.handle, resp.StatusCode, page)
+		}
+		if ck := identityCookieOf(resp); ck == nil || ck.Value != c.want {
+			t.Fatalf("entered %q, handle %q: identity cookie %+v, want %q", c.entered, c.handle, ck, c.want)
+		}
+		// The next web sign-in sends that identity to LinkKeys, with no click.
+		next, err := e.client("").BeginLogin(context.Background(), api.BeginLoginRequest{Client: client, ReturnUrl: &back})
+		if err != nil {
+			t.Fatal(err)
+		}
+		idp, err := url.Parse(b.direct(next.Url).Header.Get("Location"))
+		wantUser, _, _ := strings.Cut(c.want, "@")
+		if c.want == "example.local" {
+			wantUser = ""
+		}
+		if err != nil || idp.Query().Get("username") != wantUser {
+			t.Fatalf("handle %q: IDP URL %s, want username %q", c.handle, idp, wantUser)
+		}
+	}
+}
+
 // The person who signs in gets the code, not the program that started the
 // login. Without the code, a sign-in link sent to another person is useless.
 func TestWrongCodeFailsLogin(t *testing.T) {

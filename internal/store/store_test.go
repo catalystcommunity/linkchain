@@ -396,6 +396,25 @@ func TestLoginFlowState(t *testing.T) {
 	}
 }
 
+// MarkLogin sets the identity of the start, and a change without an
+// identity keeps it.
+func TestLoginStartIdentity(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	l := newLogin()
+	if err := db.CreateLogin(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.MarkLogin(ctx, l.LoginHash, LoginPending, LoginStarted, LoginChange{Identity: "bob@example.local"})
+	if err != nil || got.Identity != "bob@example.local" {
+		t.Fatalf("mark started = %+v, %v", got, err)
+	}
+	got, err = db.MarkLogin(ctx, l.LoginHash, LoginStarted, LoginCompleting, LoginChange{})
+	if err != nil || got.Identity != "bob@example.local" {
+		t.Fatalf("mark completing = %+v, %v", got, err)
+	}
+}
+
 // choose_identity of begin-login is kept with the login, and stays after a
 // change of status. A login without it gives false.
 func TestLoginChooseIdentity(t *testing.T) {

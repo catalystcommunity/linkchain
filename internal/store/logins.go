@@ -42,7 +42,8 @@ type Login struct {
 	CreatedMs  int64
 	ExpiresMs  int64
 	// Identity is the identity hint of begin-login; empty when the browser
-	// gives the identity at the start.
+	// gives the identity at the start. From the start on, it is the
+	// identity of the LinkKeys request ("user@domain" or "domain").
 	Identity string
 	// ChooseIdentity is choose_identity of begin-login: the start page
 	// shows an empty identity field and does not use the remembered
@@ -75,6 +76,7 @@ type LoginChange struct {
 	Nonce      string
 	APIBase    string
 	SID        string
+	Identity   string
 }
 
 const loginCols = `login_hash, start_hash, COALESCE(state_hash, ''), COALESCE(cookie_hash, ''),
@@ -145,10 +147,11 @@ func (db *DB) MarkLogin(ctx context.Context, loginHash, from, to string, c Login
 	  nonce = COALESCE(NULLIF($10, ''), nonce),
 	  api_base = COALESCE(NULLIF($11, ''), api_base),
 	  sid = COALESCE(NULLIF($12, ''), sid),
+	  identity = COALESCE(NULLIF($13, ''), identity),
 	  credential_key = CASE WHEN $3 = '`+LoginFailed+`' THEN NULL ELSE credential_key END
 	  WHERE login_hash = $1 AND status = $2
 	  RETURNING `+loginCols, loginHash, from, to, c.StateHash, c.CookieHash, c.CodeHash, c.Subject, c.Credential,
-		c.Domain, c.Nonce, c.APIBase, c.SID))
+		c.Domain, c.Nonce, c.APIBase, c.SID, c.Identity))
 	return l, conflict(err)
 }
 

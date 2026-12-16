@@ -372,9 +372,10 @@ func (s *Service) toLinkKeys(w http.ResponseWriter, r *http.Request, l store.Log
 	stateHash := store.Hash(p.State)
 	if err == nil {
 		// Keep the selected identity domain and the nonce: the callback
-		// verifies the assertion with them.
+		// verifies the assertion with them. Keep also the identity of the
+		// request: the callback remembers it in the browser.
 		_, err = s.cfg.DB.MarkLogin(ctx, l.LoginHash, store.LoginStarted, store.LoginStarted, store.LoginChange{
-			StateHash: stateHash, Domain: p.Domain, Nonce: p.Nonce, APIBase: p.APIBase})
+			StateHash: stateHash, Domain: p.Domain, Nonce: p.Nonce, APIBase: p.APIBase, Identity: identityText(id)})
 	}
 	if err != nil {
 		s.log().Error("sign-in start failed", "client", l.Client, "domain", id.Domain, "err", linkkeys.Why(err))
@@ -480,10 +481,12 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log().Info("sign-in", "sub", subject, "client", l.Client, "sid", sess.SID, "user_id", v.UserID, "domain", v.Domain)
-	// Remember the identity for the next start in this browser. A sign-in
-	// with another identity replaces it.
-	if id, err := linkkeys.ParseIdentity(v.Handle + "@" + v.Domain); err == nil {
-		setIdentityCookie(w, identityText(id))
+	// Remember the identity for the next start in this browser: the identity
+	// of the LinkKeys request, whose domain the assertion verified. The
+	// handle claim is only a display name, so it is not used. A sign-in
+	// with another identity replaces the cookie.
+	if l.Identity != "" {
+		setIdentityCookie(w, l.Identity)
 	}
 	if l.ReturnURL != "" {
 		// Same tab: the client page polls with its login_id and the code.
