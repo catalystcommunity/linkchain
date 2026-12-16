@@ -510,9 +510,12 @@ Remembered identity:
   That is a hint, not a secret.
 - After a successful `/login/callback`, linkchain sets the cookie
   `linkchain_identity` on its origin. The value is the identity that
-  signed in (`user@domain`). The cookie is `HttpOnly`, `Secure`,
-  `SameSite=Lax`, and `Path=/login`. It stays for 400 days. A new sign-in
-  with another identity replaces it. The cookie has no authority: it only
+  signed in (`user@domain`): the identity of the LinkKeys request of the
+  start, whose domain the assertion verified. When the person gave only
+  the domain, the value is the domain. linkchain does not use the
+  `handle` claim for it: the handle is only a display name. The cookie
+  is `HttpOnly`, `Secure`, `SameSite=Lax`, and `Path=/login`. It stays
+  for 400 days. A new sign-in with another identity replaces it. The cookie has no authority: it only
   fills in the identity.
 - `GET /login/start` goes straight to LinkKeys, with no click, only when
   all of these are true:
