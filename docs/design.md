@@ -512,34 +512,50 @@ Remembered identity:
   `linkchain_identity` on its origin. The value is the identity that
   signed in (`user@domain`): the identity of the LinkKeys request of the
   start, whose domain the assertion verified. When the person gave only
-  the domain, the value is the domain. linkchain does not use the
-  `handle` claim for the value. The cookie
-  is `HttpOnly`, `Secure`, `SameSite=Lax`, and `Path=/login`. It stays
-  for 400 days. A new sign-in with another identity replaces it. The cookie has no authority: it only
-  fills in the identity.
+  the domain, the value is the domain. A new sign-in with another
+  identity replaces it.
+- linkchain also sets the cookie `linkchain_account`. The value is
+  `user_id@domain` of the verified assertion, in lowercase.
+- The two cookies are `HttpOnly`, `Secure`, `SameSite=Lax`, and
+  `Path=/login`. They stay for 400 days. `POST /login/forget` deletes the
+  two cookies. The cookies have no authority. `linkchain_identity` only
+  fills in the identity. `linkchain_account` only lets linkchain refuse a
+  sign-in (see below).
+- The `handle` claim is free text that the person sets, as the display
+  name is. It is not the user of the sign-in. Thus linkchain does not
+  compare the handle with the identity, and does not use the handle for
+  a cookie value.
 - Why: on a shared computer, LinkKeys can still have a session for
   `alice@example.com`. The person selects "Use another identity" and
-  gives `bob@example.com`. LinkKeys can then send back Alice with no
-  prompt.
-- When the request has a user (`user@domain`), `/login/callback` compares
-  the user with the verified `handle` claim. The handle is `user` or
-  `user@domain`. The user parts must be the same, and a domain in the
-  handle must be the domain of the request. The comparison ignores the
-  case of ASCII letters.
-  - When they are not the same, linkchain refuses the sign-in. The login
-    fails, and `poll-login` gives `failed`. linkchain does not start a
-    session and does not set the cookie. The log line is
-    `sign-in refused` with the code `identity_mismatch`. The page (403)
-    says that LinkKeys signed the person in as the handle, not as the
-    identity of the request. It tells the person to sign out of LinkKeys
-    at the LinkKeys domain, then start the sign-in again.
-  - When the `handle` claim is not there (LinkKeys can keep it back),
-    linkchain does not refuse the sign-in. But it does not set the
-    cookie: nothing confirms the user.
-- When the request has only a domain, linkchain does not compare the
-  handle. The cookie value is the domain.
+  gives `bob@example.com`. LinkKeys can then send back the account of
+  Alice with no prompt.
+- Before `/login/callback` starts the session, it refuses the sign-in
+  when all of these are true:
+  - The identity of the request has a user (`user@domain`).
+  - The browser sends a valid `linkchain_identity` that is not the
+    identity of the request. The comparison ignores case.
+  - The browser sends a `linkchain_account` that is the same as
+    `user_id@domain` of the assertion now.
+
+  Then the person asked for another identity, but LinkKeys sent back
+  the same account as before.
+- When linkchain refuses the sign-in:
+  - The login fails, and `poll-login` gives `failed`.
+  - linkchain does not start a session, and does not change the two
+    cookies.
+  - The log line is `sign-in refused` with the code `identity_mismatch`.
+  - The page (403) has the title "LinkKeys signed you in as the same
+    account as before". It shows the identity of the request and the
+    remembered identity. It tells the person to sign out of LinkKeys at
+    the LinkKeys domain, then start the sign-in again. If the identity of
+    the request is a different name for the same account, the person
+    selects "Forget this identity on this device" on the start page, then
+    starts the sign-in again.
+- In all other cases, the sign-in continues as before. This includes a
+  request with only a domain, a browser with no cookies, and an account
+  that is not the remembered account.
 - This check only refuses a sign-in. The subject is always
-  `user_id@domain` of the verified assertion, not the handle.
+  `user_id@domain` of the verified assertion.
 - `GET /login/start` goes straight to LinkKeys, with no click, only when
   all of these are true:
   - The login has a `return_url` (a web or app sign-in).

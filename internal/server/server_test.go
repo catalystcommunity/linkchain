@@ -855,28 +855,53 @@ func TestReturnURLAppScheme(t *testing.T) {
 	}
 }
 
-// identityCookieOf gives the cookie linkchain_identity that resp sets, or
-// nil.
-func identityCookieOf(resp *http.Response) *http.Cookie {
+// cookieOf gives the cookie name that resp sets, or nil.
+func cookieOf(resp *http.Response, name string) *http.Cookie {
 	for _, c := range resp.Cookies() {
-		if c.Name == "linkchain_identity" {
+		if c.Name == name {
 			return c
 		}
 	}
 	return nil
 }
 
-// remembered gives the identity that the browser sends to /login/start, or
-// "".
-func (b *browser) remembered() string {
+// identityCookieOf gives the cookie linkchain_identity that resp sets, or
+// nil.
+func identityCookieOf(resp *http.Response) *http.Cookie { return cookieOf(resp, "linkchain_identity") }
+
+// accountCookieOf gives the cookie linkchain_account that resp sets, or nil.
+func accountCookieOf(resp *http.Response) *http.Cookie { return cookieOf(resp, "linkchain_account") }
+
+// wantRememberCookie checks that c sets value, with the attributes of the
+// remembered identity and account: HttpOnly, Secure, SameSite=Lax, Path
+// /login, and 400 days.
+func wantRememberCookie(t *testing.T, what string, c *http.Cookie, value string) {
+	t.Helper()
+	if c == nil || c.Value != value || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode ||
+		c.Path != "/login" || c.MaxAge != 400*24*60*60 {
+		t.Fatalf("%s: cookie %+v, want %q", what, c, value)
+	}
+}
+
+// cookie gives the value of the cookie name that the browser sends to
+// /login/start, or "".
+func (b *browser) cookie(name string) string {
 	hu, _ := url.Parse(b.e.hs.URL)
 	for _, c := range b.hc.Jar.Cookies(&url.URL{Scheme: "https", Host: hu.Host, Path: "/login/start"}) {
-		if c.Name == "linkchain_identity" {
+		if c.Name == name {
 			return c.Value
 		}
 	}
 	return ""
 }
+
+// remembered gives the identity that the browser sends to /login/start, or
+// "".
+func (b *browser) remembered() string { return b.cookie("linkchain_identity") }
+
+// rememberedAccount gives the account that the browser sends to /login, or
+// "".
+func (b *browser) rememberedAccount() string { return b.cookie("linkchain_account") }
 
 var anotherRE = regexp.MustCompile(`<a href="(start\?another=1&amp;t=lst_[A-Za-z0-9_-]{43})">Use another identity</a>`)
 
@@ -942,6 +967,10 @@ func TestRememberedIdentity(t *testing.T) {
 		}
 		if got := b.remembered(); got != "alice@example.local" {
 			t.Fatalf("remembered %q", got)
+		}
+		wantRememberCookie(t, "account", accountCookieOf(resp), aliceID+"@example.local")
+		if got := b.rememberedAccount(); got != aliceID+"@example.local" {
+			t.Fatalf("remembered account %q", got)
 		}
 	})
 
@@ -1048,12 +1077,16 @@ func TestRememberedIdentity(t *testing.T) {
 		tok := startToken(r.Url)
 		for _, h := range [][]string{{}, {"Origin", "https://evil.example"}, {"Origin", public, "Sec-Fetch-Site", "cross-site"}} {
 			resp, page := b.do("POST", public+"/login/forget", url.Values{"t": {tok}}, h...)
-			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "did not come from the linkchain sign-in page") || identityCookieOf(resp) != nil {
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "did not come from the linkchain sign-in page") || identityCookieOf(resp) != nil ||
+				accountCookieOf(resp) != nil {
 				t.Fatalf("headers %q: status %d: %s", h, resp.StatusCode, page)
 			}
 		}
 		if got := b.remembered(); got != "bob@example.local" {
 			t.Fatalf("a refused post changed the cookie: remembered %q", got)
+		}
+		if got := b.rememberedAccount(); got != bobID+"@example.local" {
+			t.Fatalf("a refused post changed the account cookie: %q", got)
 		}
 		resp, page := b.do("POST", public+"/login/forget", url.Values{"t": {tok}}, "Origin", public)
 		c := identityCookieOf(resp)
@@ -1062,8 +1095,14 @@ func TestRememberedIdentity(t *testing.T) {
 			!strings.Contains(page, `<input id="identity" name="identity" value="" required`) || strings.Contains(page, "bob@example.local") {
 			t.Fatalf("forget %d, cookie %+v: %s", resp.StatusCode, c, page)
 		}
+		if a := accountCookieOf(resp); a == nil || a.MaxAge >= 0 || a.Path != "/login" {
+			t.Fatalf("forget: account cookie %+v, want deleted", a)
+		}
 		if got := b.remembered(); got != "" {
 			t.Fatalf("remembered %q after forget", got)
+		}
+		if got := b.rememberedAccount(); got != "" {
+			t.Fatalf("remembered account %q after forget", got)
 		}
 		// A web sign-in now shows the page.
 		w := begin(web)
@@ -1080,25 +1119,18 @@ func TestRememberedIdentity(t *testing.T) {
 }
 
 // The identity cookie holds the identity of the LinkKeys request, not the
-// handle claim. A handle that confirms the user of the request gives the
-// identity that the person gave at the start. A missing handle gives no
-// cookie: nothing confirms the user. A handle that is a display name or
-// another name refuses the sign-in (TestCallbackIdentityMismatch). With
-// only a domain, the handle does not change the cookie.
+// handle claim: the handle is free text that the person sets (a display
+// name, another name, or nothing). linkchain does not compare it, so it
+// does not refuse a sign-in or change the cookie.
 func TestRememberedIdentityNotHandle(t *testing.T) {
 	e := setup(t)
 	back := appSite + "/done"
-	// want is the identity cookie; "" is no cookie. refused is a refused
-	// sign-in.
-	cases := []struct {
-		entered, handle, want string
-		refused               bool
-	}{
-		{"alice@example.local", "", "", false},
-		{"alice@example.local", "Alice Smith", "", true},
-		{"alice@example.local", "Bobby", "", true},
-		{"Example.Local", "Alice", "example.local", false},
-		{"alice@example.local", "ALICE@Example.Local", "alice@example.local", false},
+	cases := []struct{ entered, handle, want string }{
+		{"alice@example.local", "", "alice@example.local"},
+		{"alice@example.local", "Alice Smith", "alice@example.local"},
+		{"alice@example.local", "Bobby", "alice@example.local"},
+		{"alice@example.local", "ALICE@Example.Local", "alice@example.local"},
+		{"Example.Local", "Alice", "example.local"},
 	}
 	for _, c := range cases {
 		b := e.browser()
@@ -1111,23 +1143,10 @@ func TestRememberedIdentityNotHandle(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp, page := b.do("GET", cb, nil)
-		if c.refused {
-			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "LinkKeys signed you in as") || identityCookieOf(resp) != nil {
-				t.Fatalf("entered %q, handle %q: callback %d, identity cookie %+v: %s", c.entered, c.handle, resp.StatusCode, identityCookieOf(resp), page)
-			}
-			continue
-		}
 		if resp.StatusCode != http.StatusSeeOther {
-			t.Fatalf("handle %q: callback %d: %s", c.handle, resp.StatusCode, page)
+			t.Fatalf("entered %q, handle %q: callback %d: %s", c.entered, c.handle, resp.StatusCode, page)
 		}
-		ck := identityCookieOf(resp)
-		if c.want == "" {
-			if ck != nil {
-				t.Fatalf("entered %q, handle %q: identity cookie %+v, want none", c.entered, c.handle, ck)
-			}
-			continue
-		}
-		if ck == nil || ck.Value != c.want {
+		if ck := identityCookieOf(resp); ck == nil || ck.Value != c.want {
 			t.Fatalf("entered %q, handle %q: identity cookie %+v, want %q", c.entered, c.handle, ck, c.want)
 		}
 		// The next web sign-in sends that identity to LinkKeys, with no click.
@@ -1146,16 +1165,17 @@ func TestRememberedIdentityNotHandle(t *testing.T) {
 	}
 }
 
-// On a shared computer, LinkKeys can still have a session of alice. The
+// On a shared computer, LinkKeys can still have the session of alice. The
 // person selects "Use another identity" and gives bob@example.local, and
-// LinkKeys sends back alice with no prompt. When the request has a user and
-// the handle claim names another user, the callback refuses the sign-in
-// (section 8.1). A missing handle does not refuse, but gives no identity
-// cookie. A request with only a domain does not change.
+// LinkKeys sends back the account of alice with no prompt. When the request
+// has a user, the browser remembers another identity, and the remembered
+// account is the account that LinkKeys sent back, the callback refuses the
+// sign-in (section 8.1). In all other cases the sign-in works.
 func TestCallbackIdentityMismatch(t *testing.T) {
 	ctx := context.Background()
 	alice := "user:" + aliceID + "@example.local"
 	bob := "user:" + bobID + "@example.local"
+	aliceAccount, bobAccount := aliceID+"@example.local", bobID+"@example.local"
 	// signIn runs a CLI sign-in in b: the person gives entered at the start,
 	// and LinkKeys sends back the user userID with the handle claim handle.
 	signIn := func(e env, b *browser, entered, userID, handle string) (api.BeginLoginResponse, *http.Response, string) {
@@ -1171,8 +1191,9 @@ func TestCallbackIdentityMismatch(t *testing.T) {
 		resp, page := b.do("GET", cb, nil)
 		return r, resp, page
 	}
-	// completes checks that the sign-in r completed for subject.
-	completes := func(e env, what string, r api.BeginLoginResponse, resp *http.Response, page, subject string) {
+	// completes checks that the sign-in r completed for subject, and that it
+	// set the identity cookie to identity and the account cookie to account.
+	completes := func(e env, what string, r api.BeginLoginResponse, resp *http.Response, page, subject, identity, account string) {
 		t.Helper()
 		code := pageCodeRE.FindString(page)
 		if resp.StatusCode != http.StatusOK || code == "" {
@@ -1181,107 +1202,141 @@ func TestCallbackIdentityMismatch(t *testing.T) {
 		if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || p.Credential == nil || str(p.Subject) != subject {
 			t.Fatalf("%s: poll = %+v", what, p)
 		}
+		wantRememberCookie(t, what+": identity", identityCookieOf(resp), identity)
+		wantRememberCookie(t, what+": account", accountCookieOf(resp), account)
+	}
+	// remembers checks the cookies of b.
+	remembers := func(what string, b *browser, identity, account string) {
+		t.Helper()
+		if got := b.remembered(); got != identity {
+			t.Fatalf("%s: remembered %q, want %q", what, got, identity)
+		}
+		if got := b.rememberedAccount(); got != account {
+			t.Fatalf("%s: remembered account %q, want %q", what, got, account)
+		}
 	}
 
-	t.Run("matching handle", func(t *testing.T) {
+	t.Run("same account, another identity", func(t *testing.T) {
 		e := setup(t)
-		for _, h := range []string{"bob", "Bob", "BOB", "bob@example.local", "Bob@Example.Local"} {
-			b := e.browser()
-			r, resp, page := signIn(e, b, "Bob@Example.Local", bobID, h)
-			completes(e, "handle "+h, r, resp, page, bob)
-			if c := identityCookieOf(resp); c == nil || c.Value != "bob@example.local" {
-				t.Fatalf("handle %q: identity cookie %+v", h, c)
-			}
+		cases := []struct {
+			before, entered, handle, remembered string
+		}{
+			{"alice@example.local", "bob@example.local", "alice", "alice@example.local"},
+			// The handle is not compared: a handle "bob" does not help.
+			{"alice@example.local", "Bob@Example.Local", "bob", "alice@example.local"},
+			{"alice@example.local", "carol@example.local", "", "alice@example.local"},
+			// The remembered identity is only a domain.
+			{"Example.Local", "bob@example.local", "Alice", "example.local"},
+			// The page escapes the values.
+			{"o'neil&co@example.local", "bob@example.local", "<b>alice</b>", "o'neil&co@example.local"},
 		}
-	})
-
-	t.Run("different handle", func(t *testing.T) {
-		e := setup(t)
-		b := e.browser()
-		// alice signed in before on this computer.
-		r, resp, page := signIn(e, b, "alice@example.local", aliceID, "alice")
-		completes(e, "alice", r, resp, page, alice)
-		if got := b.remembered(); got != "alice@example.local" {
-			t.Fatalf("remembered %q", got)
-		}
-		cases := []struct{ userID, handle string }{
-			{aliceID, "alice"},
-			{aliceID, "Alice@Example.Local"},
-			{aliceID, "<b>alice</b>"},
-			{bobID, "bob@" + other}, // the user is the same, the domain is not
-			{bobID, "bobby"},
-			{bobID, "bo"},
-			{bobID, "bob\u212a"}, // a Kelvin sign is not the letter k
+		if len(cases) == 0 {
+			t.Fatal("no cases")
 		}
 		for _, c := range cases {
-			r, resp, page := signIn(e, b, "bob@example.local", c.userID, c.handle)
-			h := html.EscapeString(c.handle)
+			b := e.browser()
+			// alice signed in before on this computer.
+			r, resp, page := signIn(e, b, c.before, aliceID, c.handle)
+			completes(e, "before", r, resp, page, alice, c.remembered, aliceAccount)
+			r, resp, page = signIn(e, b, c.entered, aliceID, c.handle)
+			req := html.EscapeString(strings.ToLower(c.entered))
+			rem := html.EscapeString(c.remembered)
 			for _, w := range []string{
-				"<h1>LinkKeys signed you in as " + h + ", not bob@example.local</h1>",
-				"You asked to sign in as bob@example.local, but LinkKeys sent back " + h + ".",
-				"<p>Sign out of LinkKeys at example.local, then start the sign-in again in app.</p>",
+				"<h1>LinkKeys signed you in as the same account as before</h1>",
+				"You asked for " + req + ", but LinkKeys sent back the account that last signed in on this browser (" + rem +
+					"). LinkKeys probably still has that session.",
+				"<p>Sign out of LinkKeys at example.local, then start the sign-in again in app. If " + req +
+					" is really another name for the same account, select Forget this identity on this device on the sign-in page, then start again.</p>",
 			} {
 				if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, w) {
-					t.Fatalf("handle %q: callback %d, no %q: %s", c.handle, resp.StatusCode, w, page)
+					t.Fatalf("%q then %q: callback %d, no %q: %s", c.before, c.entered, resp.StatusCode, w, page)
 				}
 			}
-			if strings.Contains(page, "<b>alice</b>") || pageCodeRE.MatchString(page) {
-				t.Fatalf("handle %q: not escaped, or a code: %s", c.handle, page)
+			if strings.Contains(page, c.remembered) && c.remembered != rem || strings.Contains(page, "<b>alice</b>") || pageCodeRE.MatchString(page) {
+				t.Fatalf("%q then %q: not escaped, or a code: %s", c.before, c.entered, page)
 			}
-			// No identity cookie: the browser still remembers alice.
-			if ck := identityCookieOf(resp); ck != nil {
-				t.Fatalf("handle %q: identity cookie %+v", c.handle, ck)
+			// Neither cookie changes.
+			if ck, ac := identityCookieOf(resp), accountCookieOf(resp); ck != nil || ac != nil {
+				t.Fatalf("%q then %q: cookies %+v, %+v", c.before, c.entered, ck, ac)
 			}
-			if got := b.remembered(); got != "alice@example.local" {
-				t.Fatalf("handle %q: remembered %q", c.handle, got)
-			}
+			remembers("refused", b, c.remembered, aliceAccount)
 			// The login failed, with no subject and no session, and poll-login
 			// sees the failure.
 			l, err := e.db.LoginByID(ctx, store.Hash(r.LoginId))
 			if err != nil || l.Status != store.LoginFailed || l.Subject != "" || l.SID != "" {
-				t.Fatalf("handle %q: login %+v, %v", c.handle, l, err)
+				t.Fatalf("%q then %q: login %+v, %v", c.before, c.entered, l, err)
 			}
 			if p := e.poll(r.LoginId, 0); p.Status != "failed" || p.Credential != nil || p.Subject != nil {
-				t.Fatalf("handle %q: poll = %+v", c.handle, p)
+				t.Fatalf("%q then %q: poll = %+v", c.before, c.entered, p)
 			}
 		}
 		if n := strings.Count(e.logs.String(), `"msg":"sign-in refused","code":"identity_mismatch","client":"app","domain":"example.local"`); n != len(cases) {
 			t.Fatalf("%d log lines of identity_mismatch, want %d: %s", n, len(cases), e.logs.String())
 		}
-		// Only the first sign-in of alice has a session; bob has none.
+		// Only the sign-ins before have a session; the refused ones have none.
 		now := time.Now().UnixMilli()
-		if n, err := e.db.EndSubjectSessions(ctx, alice, now); err != nil || n != 1 {
-			t.Fatalf("sessions of alice: %d, %v; want 1", n, err)
-		}
-		if n, err := e.db.EndSubjectSessions(ctx, bob, now); err != nil || n != 0 {
-			t.Fatalf("sessions of bob: %d, %v; want 0", n, err)
+		if n, err := e.db.EndSubjectSessions(ctx, alice, now); err != nil || n != int64(len(cases)) {
+			t.Fatalf("sessions of alice: %d, %v; want %d", n, err, len(cases))
 		}
 	})
 
-	t.Run("handle absent", func(t *testing.T) {
+	t.Run("forget, then the same account with another name", func(t *testing.T) {
 		e := setup(t)
 		b := e.browser()
-		r, resp, page := signIn(e, b, "bob@example.local", bobID, "")
-		completes(e, "no handle", r, resp, page, bob)
-		if c := identityCookieOf(resp); c != nil {
-			t.Fatalf("identity cookie %+v, want none", c)
+		r, resp, page := signIn(e, b, "alice@example.local", aliceID, "Alice")
+		completes(e, "alice", r, resp, page, alice, "alice@example.local", aliceAccount)
+		if _, resp, _ := signIn(e, b, "al@example.local", aliceID, "Alice"); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("another name: callback %d, want 403", resp.StatusCode)
 		}
-		if got := b.remembered(); got != "" {
-			t.Fatalf("remembered %q", got)
+		if resp, _ := b.do("POST", public+"/login/forget", url.Values{}, "Origin", public); resp.StatusCode != http.StatusOK {
+			t.Fatalf("forget %d", resp.StatusCode)
 		}
+		remembers("after forget", b, "", "")
+		r, resp, page = signIn(e, b, "al@example.local", aliceID, "Alice")
+		completes(e, "another name after forget", r, resp, page, alice, "al@example.local", aliceAccount)
+	})
+
+	t.Run("another account, another identity", func(t *testing.T) {
+		e := setup(t)
+		b := e.browser()
+		r, resp, page := signIn(e, b, "alice@example.local", aliceID, "Alice")
+		completes(e, "alice", r, resp, page, alice, "alice@example.local", aliceAccount)
+		// The handle is not compared: a handle "alice" does not refuse.
+		r, resp, page = signIn(e, b, "bob@example.local", bobID, "alice")
+		completes(e, "bob", r, resp, page, bob, "bob@example.local", bobAccount)
+		remembers("bob", b, "bob@example.local", bobAccount)
+	})
+
+	t.Run("same identity", func(t *testing.T) {
+		e := setup(t)
+		b := e.browser()
+		r, resp, page := signIn(e, b, "alice@example.local", aliceID, "Alice")
+		completes(e, "first", r, resp, page, alice, "alice@example.local", aliceAccount)
+		for _, entered := range []string{"alice@example.local", "ALICE@Example.Local"} {
+			r, resp, page = signIn(e, b, entered, aliceID, "Tod")
+			completes(e, entered, r, resp, page, alice, "alice@example.local", aliceAccount)
+		}
+		remembers("same identity", b, "alice@example.local", aliceAccount)
+	})
+
+	t.Run("no cookies", func(t *testing.T) {
+		e := setup(t)
+		b := e.browser()
+		// Also with no handle claim: LinkKeys can keep it back.
+		r, resp, page := signIn(e, b, "bob@example.local", aliceID, "")
+		completes(e, "no cookies", r, resp, page, alice, "bob@example.local", aliceAccount)
+		remembers("no cookies", b, "bob@example.local", aliceAccount)
 	})
 
 	t.Run("domain only", func(t *testing.T) {
 		e := setup(t)
-		// The handle does not matter: the request has no user.
-		for _, h := range []string{"bob", "", "alice@" + other} {
-			b := e.browser()
-			r, resp, page := signIn(e, b, "Example.Local", aliceID, h)
-			completes(e, "handle "+h, r, resp, page, alice)
-			if c := identityCookieOf(resp); c == nil || c.Value != "example.local" {
-				t.Fatalf("handle %q: identity cookie %+v", h, c)
-			}
-		}
+		b := e.browser()
+		r, resp, page := signIn(e, b, "alice@example.local", aliceID, "Alice")
+		completes(e, "alice", r, resp, page, alice, "alice@example.local", aliceAccount)
+		// The request has no user: the same account does not refuse.
+		r, resp, page = signIn(e, b, "Example.Local", aliceID, "bob")
+		completes(e, "domain only", r, resp, page, alice, "example.local", aliceAccount)
+		remembers("domain only", b, "example.local", aliceAccount)
 	})
 }
 

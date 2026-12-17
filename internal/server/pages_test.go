@@ -142,10 +142,10 @@ func TestPages(t *testing.T) {
 		{"LinkKeys refused", linkKeysRefusedPage("app", "nonce-mismatch"), "2 Sign in at LinkKeys", []string{
 			"LinkKeys did not verify the sign in", "Reason from LinkKeys: nonce-mismatch",
 			"<p>Start the sign-in again in app. If it happens again, ask the admin of linkchain for help.</p>"}},
-		{"identity mismatch", identityMismatchPage("app", "alice", "bob@example.local", "example.local"), "2 Sign in at LinkKeys", []string{
-			"<h1>LinkKeys signed you in as alice, not bob@example.local</h1>",
-			"You asked to sign in as bob@example.local, but LinkKeys sent back alice.",
-			"<p>Sign out of LinkKeys at example.local, then start the sign-in again in app.</p>"}},
+		{"identity mismatch", identityMismatchPage("app", "bob@example.local", "alice@example.local", "example.local"), "2 Sign in at LinkKeys", []string{
+			"<h1>LinkKeys signed you in as the same account as before</h1>",
+			"You asked for bob@example.local, but LinkKeys sent back the account that last signed in on this browser (alice@example.local). LinkKeys probably still has that session.",
+			"<p>Sign out of LinkKeys at example.local, then start the sign-in again in app. If bob@example.local is really another name for the same account, select Forget this identity on this device on the sign-in page, then start again.</p>"}},
 		{"LinkKeys failed", linkKeysFailedPage("app"), "2 Sign in at LinkKeys", []string{
 			"<h1>LinkKeys could not complete the sign-in</h1>", "<p>Wait a minute, then start the sign-in again in app.</p>"}},
 		{"not available", unavailablePage(stepConfirm, "app"), "1 Confirm here", []string{"<p>Wait a minute and try again.</p>"}},
@@ -220,7 +220,7 @@ func TestPageEscapes(t *testing.T) {
 		strings.Contains(body, "<i>app</i>") {
 		t.Fatalf("not escaped:\n%s", body)
 	}
-	_, body = renderPage(t, identityMismatchPage(`<i>app</i>`, `<b>Eve</b>`, `"bob"@example.local`, `<u>example.local</u>`))
+	_, body = renderPage(t, identityMismatchPage(`<i>app</i>`, `"bob"@example.local`, `<b>Eve</b>`, `<u>example.local</u>`))
 	for _, raw := range []string{"<b>Eve</b>", `"bob"`, "<u>example.local</u>", "<i>app</i>"} {
 		if strings.Contains(body, raw) {
 			t.Fatalf("%s not escaped:\n%s", raw, body)

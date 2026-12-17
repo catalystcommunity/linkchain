@@ -30,7 +30,10 @@
 //     it makes the session and the credential, and gives a one-time code to
 //     the browser only. It sets the cookie linkchain_identity with the
 //     identity that signed in: a hint for the next start, not a secret and
-//     not a session. POST /login/forget deletes it.
+//     not a session. It sets the cookie linkchain_account with
+//     user_id@domain of the assertion: with it, the callback refuses a
+//     request of another identity for which LinkKeys sends back the same
+//     account (identityMismatch). POST /login/forget deletes the two.
 //  4. poll-login (anonymous) with login_id and the code gives the
 //     credential one time. When begin-login had a credential_key (an
 //     ML-KEM-768 encapsulation key of the client), it gives the credential

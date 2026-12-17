@@ -33,38 +33,6 @@ func TestParseIdentity(t *testing.T) {
 	}
 }
 
-func TestHandleMatches(t *testing.T) {
-	bob := lk.Identity{Username: "bob", Domain: "example.local"}
-	cases := []struct {
-		id     lk.Identity
-		handle string
-		want   bool
-	}{
-		{bob, "bob", true},
-		{bob, "BOB", true},
-		{bob, "bob@example.local", true},
-		{bob, "Bob@Example.LOCAL", true},
-		{lk.Identity{Username: "Bob.X", Domain: "localhost:8443"}, "bob.x@LOCALHOST:8443", true},
-		{bob, "alice", false},
-		{bob, "alice@example.local", false},
-		{bob, "bob@other.example", false},
-		{bob, "bob@", false},
-		{bob, "@example.local", false},
-		{bob, "", false},
-		{bob, "bobby", false},
-		{bob, "bo", false},
-		{bob, " bob", false},
-		{bob, "bob@bob@example.local", false},
-		{lk.Identity{Username: "kim", Domain: "example.local"}, "\u212aim", false}, // Kelvin sign
-		{lk.Identity{Username: "kim", Domain: "example.local"}, "kim@example.loca\u212a", false},
-	}
-	for _, c := range cases {
-		if got := lk.HandleMatches(c.id, c.handle); got != c.want {
-			t.Errorf("HandleMatches(%+v, %q) = %v, want %v", c.id, c.handle, got, c.want)
-		}
-	}
-}
-
 type env struct {
 	d *fakelk.Domain
 	c *lk.Client
