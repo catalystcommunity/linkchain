@@ -230,8 +230,12 @@ The browser remembers the identity of the last sign-in (the cookie
 `return_url`) then goes straight to LinkKeys, with no click. A sign-in
 without a `return_url` always shows the start page. To sign in as another
 person, select "Use another identity" on the start page, or start the
-sign-in with `choose_identity: true`. "Forget this identity on this
-device" deletes the cookie (design section 8.1).
+sign-in with `choose_identity: true`. The browser also remembers the
+LinkKeys account of the last sign-in (the cookie `linkchain_account`).
+When LinkKeys sends back that account for a request of another identity,
+linkchain refuses the sign-in: sign out of LinkKeys, then start again.
+"Forget this identity on this device" deletes the two cookies (design
+section 8.1).
 
 ## Move from Magi (slice 2)
 

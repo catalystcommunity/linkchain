@@ -213,17 +213,24 @@ func (s *Service) startPage(w http.ResponseWriter, r *http.Request) {
 // identity of the start. The one sign-in session stays at LinkKeys.
 const identityCookie = "linkchain_identity"
 
-// identityCookieAge is the life of identityCookie: about 400 days, the
-// longest that browsers keep a cookie.
+// accountCookie is the cookie of the account that last signed in in this
+// browser: user_id@domain of the verified assertion, in lowercase. It has
+// no authority: it only lets the callback refuse a sign-in that LinkKeys
+// completed for the same account as before (identityMismatch).
+const accountCookie = "linkchain_account"
+
+// identityCookieAge is the life of identityCookie and accountCookie: about
+// 400 days, the longest that browsers keep a cookie.
 const identityCookieAge = 400 * 24 * 60 * 60
 
-// setIdentityCookie sets identityCookie to value; an empty value deletes it.
-func setIdentityCookie(w http.ResponseWriter, value string) {
+// setRememberCookie sets the cookie name (identityCookie or accountCookie)
+// to value; an empty value deletes it.
+func setRememberCookie(w http.ResponseWriter, name, value string) {
 	age := identityCookieAge
 	if value == "" {
 		age = -1
 	}
-	http.SetCookie(w, &http.Cookie{Name: identityCookie, Value: value, Path: "/login", MaxAge: age,
+	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/login", MaxAge: age,
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
 }
 
@@ -325,7 +332,7 @@ func (s *Service) startPost(w http.ResponseWriter, r *http.Request) {
 }
 
 // forget serves POST /login/forget (same origin only): it deletes the
-// remembered identity of this browser. Then it shows the start page again,
+// remembered identity and account of this browser. Then it shows the start page again,
 // with the empty identity field, when the start link t still works, and
 // otherwise a short page.
 func (s *Service) forget(w http.ResponseWriter, r *http.Request) {
@@ -333,7 +340,8 @@ func (s *Service) forget(w http.ResponseWriter, r *http.Request) {
 		render(w, http.StatusForbidden, crossSitePage())
 		return
 	}
-	setIdentityCookie(w, "")
+	setRememberCookie(w, identityCookie, "")
+	setRememberCookie(w, accountCookie, "")
 	t := r.PostFormValue("t")
 	var l store.Login
 	if startRE.MatchString(t) {
@@ -458,14 +466,15 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	// LinkKeys can still have a session of another person (a shared
-	// computer) and send back that person with no prompt. When the person
-	// asked for a user, a handle claim that names another user stops the
-	// sign-in. This check only refuses: the subject stays user_id@domain of
-	// the verified assertion.
-	requested, _ := linkkeys.ParseIdentity(l.Identity)
-	if requested.Username != "" && v.Handle != "" && !linkkeys.HandleMatches(requested, v.Handle) {
-		finish(http.StatusForbidden, "identity_mismatch", identityMismatchPage(app, v.Handle, l.Identity, l.Domain))
+	// On a shared computer, LinkKeys can still have the session of the
+	// account that signed in before, and send it back with no prompt. When
+	// the person asked for another identity than the remembered one, and
+	// LinkKeys sends back the remembered account, stop the sign-in. The
+	// handle claim is free text that the person sets, so it is not compared.
+	// This check only refuses: the subject stays user_id@domain of the
+	// verified assertion.
+	if remembered, same := identityMismatch(r, l.Identity, v); same {
+		finish(http.StatusForbidden, "identity_mismatch", identityMismatchPage(app, l.Identity, remembered, l.Domain))
 		return
 	}
 	subject, err := s.subject(ctx, l.Client, v)
@@ -494,12 +503,11 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	// Remember the identity for the next start in this browser: the identity
 	// of the LinkKeys request, whose domain the assertion verified. The
 	// handle claim does not give the value. A sign-in with another identity
-	// replaces the cookie. When the request has a user, the cookie needs a
-	// handle claim that confirms that user (checked above): LinkKeys can
-	// keep the claim back, and then nothing confirms the user.
-	if l.Identity != "" && (requested.Username == "" || v.Handle != "") {
-		setIdentityCookie(w, l.Identity)
+	// replaces the cookie. Remember also the account, for identityMismatch.
+	if l.Identity != "" {
+		setRememberCookie(w, identityCookie, l.Identity)
 	}
+	setRememberCookie(w, accountCookie, accountText(v))
 	if l.ReturnURL != "" {
 		// Same tab: the client page polls with its login_id and the code.
 		u, _ := url.Parse(l.ReturnURL)
@@ -517,6 +525,41 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	// The code works one time, until the login expires (pollResult).
 	render(w, http.StatusOK, view{Kind: pageCode, Step: stepBack, App: app, Title: "Signed in as " + name, Name: name,
 		Code: code, Life: minutesText(time.UnixMilli(l.ExpiresMs).Sub(s.now()))})
+}
+
+// accountText is the account of a verified sign-in for accountCookie:
+// user_id@domain, in lowercase.
+func accountText(v linkkeys.Verified) string {
+	return strings.ToLower(v.UserID + "@" + v.Domain)
+}
+
+// identityMismatch reports whether LinkKeys sent back the same account as
+// before for a request of another identity: the request requested has a
+// user, the browser remembers a valid identity that is not requested
+// (ignoring case), and the remembered account (accountCookie) is the
+// account of v. It also gives the remembered identity.
+func identityMismatch(r *http.Request, requested string, v linkkeys.Verified) (string, bool) {
+	req, err := linkkeys.ParseIdentity(requested)
+	if err != nil || req.Username == "" {
+		return "", false
+	}
+	ic, err := r.Cookie(identityCookie)
+	if err != nil {
+		return "", false
+	}
+	id, err := linkkeys.ParseIdentity(ic.Value)
+	if err != nil {
+		return "", false
+	}
+	remembered := identityText(id)
+	if strings.EqualFold(remembered, identityText(req)) {
+		return "", false
+	}
+	ac, err := r.Cookie(accountCookie)
+	if err != nil || ac.Value != accountText(v) {
+		return "", false
+	}
+	return remembered, true
 }
 
 var userIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
