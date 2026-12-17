@@ -1080,17 +1080,25 @@ func TestRememberedIdentity(t *testing.T) {
 }
 
 // The identity cookie holds the identity of the LinkKeys request, not the
-// handle claim: the handle is only a display name. A missing handle, a
-// handle that is a display name, and a handle that is another name all
-// give the identity that the person gave at the start.
+// handle claim. A handle that confirms the user of the request gives the
+// identity that the person gave at the start. A missing handle gives no
+// cookie: nothing confirms the user. A handle that is a display name or
+// another name refuses the sign-in (TestCallbackIdentityMismatch). With
+// only a domain, the handle does not change the cookie.
 func TestRememberedIdentityNotHandle(t *testing.T) {
 	e := setup(t)
 	back := appSite + "/done"
-	cases := []struct{ entered, handle, want string }{
-		{"alice@example.local", "", "alice@example.local"},
-		{"alice@example.local", "Alice Smith", "alice@example.local"},
-		{"alice@example.local", "Bobby", "alice@example.local"},
-		{"Example.Local", "Alice", "example.local"},
+	// want is the identity cookie; "" is no cookie. refused is a refused
+	// sign-in.
+	cases := []struct {
+		entered, handle, want string
+		refused               bool
+	}{
+		{"alice@example.local", "", "", false},
+		{"alice@example.local", "Alice Smith", "", true},
+		{"alice@example.local", "Bobby", "", true},
+		{"Example.Local", "Alice", "example.local", false},
+		{"alice@example.local", "ALICE@Example.Local", "alice@example.local", false},
 	}
 	for _, c := range cases {
 		b := e.browser()
@@ -1103,10 +1111,23 @@ func TestRememberedIdentityNotHandle(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp, page := b.do("GET", cb, nil)
+		if c.refused {
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "LinkKeys signed you in as") || identityCookieOf(resp) != nil {
+				t.Fatalf("entered %q, handle %q: callback %d, identity cookie %+v: %s", c.entered, c.handle, resp.StatusCode, identityCookieOf(resp), page)
+			}
+			continue
+		}
 		if resp.StatusCode != http.StatusSeeOther {
 			t.Fatalf("handle %q: callback %d: %s", c.handle, resp.StatusCode, page)
 		}
-		if ck := identityCookieOf(resp); ck == nil || ck.Value != c.want {
+		ck := identityCookieOf(resp)
+		if c.want == "" {
+			if ck != nil {
+				t.Fatalf("entered %q, handle %q: identity cookie %+v, want none", c.entered, c.handle, ck)
+			}
+			continue
+		}
+		if ck == nil || ck.Value != c.want {
 			t.Fatalf("entered %q, handle %q: identity cookie %+v, want %q", c.entered, c.handle, ck, c.want)
 		}
 		// The next web sign-in sends that identity to LinkKeys, with no click.
@@ -1123,6 +1144,145 @@ func TestRememberedIdentityNotHandle(t *testing.T) {
 			t.Fatalf("handle %q: IDP URL %s, want username %q", c.handle, idp, wantUser)
 		}
 	}
+}
+
+// On a shared computer, LinkKeys can still have a session of alice. The
+// person selects "Use another identity" and gives bob@example.local, and
+// LinkKeys sends back alice with no prompt. When the request has a user and
+// the handle claim names another user, the callback refuses the sign-in
+// (section 8.1). A missing handle does not refuse, but gives no identity
+// cookie. A request with only a domain does not change.
+func TestCallbackIdentityMismatch(t *testing.T) {
+	ctx := context.Background()
+	alice := "user:" + aliceID + "@example.local"
+	bob := "user:" + bobID + "@example.local"
+	// signIn runs a CLI sign-in in b: the person gives entered at the start,
+	// and LinkKeys sends back the user userID with the handle claim handle.
+	signIn := func(e env, b *browser, entered, userID, handle string) (api.BeginLoginResponse, *http.Response, string) {
+		t.Helper()
+		r, err := e.client("").BeginLogin(ctx, api.BeginLoginRequest{Client: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cb, err := e.d.Authorize(b.start(r.Url, entered), userID, handle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, page := b.do("GET", cb, nil)
+		return r, resp, page
+	}
+	// completes checks that the sign-in r completed for subject.
+	completes := func(e env, what string, r api.BeginLoginResponse, resp *http.Response, page, subject string) {
+		t.Helper()
+		code := pageCodeRE.FindString(page)
+		if resp.StatusCode != http.StatusOK || code == "" {
+			t.Fatalf("%s: callback %d: %s", what, resp.StatusCode, page)
+		}
+		if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || p.Credential == nil || str(p.Subject) != subject {
+			t.Fatalf("%s: poll = %+v", what, p)
+		}
+	}
+
+	t.Run("matching handle", func(t *testing.T) {
+		e := setup(t)
+		for _, h := range []string{"bob", "Bob", "BOB", "bob@example.local", "Bob@Example.Local"} {
+			b := e.browser()
+			r, resp, page := signIn(e, b, "Bob@Example.Local", bobID, h)
+			completes(e, "handle "+h, r, resp, page, bob)
+			if c := identityCookieOf(resp); c == nil || c.Value != "bob@example.local" {
+				t.Fatalf("handle %q: identity cookie %+v", h, c)
+			}
+		}
+	})
+
+	t.Run("different handle", func(t *testing.T) {
+		e := setup(t)
+		b := e.browser()
+		// alice signed in before on this computer.
+		r, resp, page := signIn(e, b, "alice@example.local", aliceID, "alice")
+		completes(e, "alice", r, resp, page, alice)
+		if got := b.remembered(); got != "alice@example.local" {
+			t.Fatalf("remembered %q", got)
+		}
+		cases := []struct{ userID, handle string }{
+			{aliceID, "alice"},
+			{aliceID, "Alice@Example.Local"},
+			{aliceID, "<b>alice</b>"},
+			{bobID, "bob@" + other}, // the user is the same, the domain is not
+			{bobID, "bobby"},
+			{bobID, "bo"},
+			{bobID, "bob\u212a"}, // a Kelvin sign is not the letter k
+		}
+		for _, c := range cases {
+			r, resp, page := signIn(e, b, "bob@example.local", c.userID, c.handle)
+			h := html.EscapeString(c.handle)
+			for _, w := range []string{
+				"<h1>LinkKeys signed you in as " + h + ", not bob@example.local</h1>",
+				"You asked to sign in as bob@example.local, but LinkKeys sent back " + h + ".",
+				"<p>Sign out of LinkKeys at example.local, then start the sign-in again in app.</p>",
+			} {
+				if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, w) {
+					t.Fatalf("handle %q: callback %d, no %q: %s", c.handle, resp.StatusCode, w, page)
+				}
+			}
+			if strings.Contains(page, "<b>alice</b>") || pageCodeRE.MatchString(page) {
+				t.Fatalf("handle %q: not escaped, or a code: %s", c.handle, page)
+			}
+			// No identity cookie: the browser still remembers alice.
+			if ck := identityCookieOf(resp); ck != nil {
+				t.Fatalf("handle %q: identity cookie %+v", c.handle, ck)
+			}
+			if got := b.remembered(); got != "alice@example.local" {
+				t.Fatalf("handle %q: remembered %q", c.handle, got)
+			}
+			// The login failed, with no subject and no session, and poll-login
+			// sees the failure.
+			l, err := e.db.LoginByID(ctx, store.Hash(r.LoginId))
+			if err != nil || l.Status != store.LoginFailed || l.Subject != "" || l.SID != "" {
+				t.Fatalf("handle %q: login %+v, %v", c.handle, l, err)
+			}
+			if p := e.poll(r.LoginId, 0); p.Status != "failed" || p.Credential != nil || p.Subject != nil {
+				t.Fatalf("handle %q: poll = %+v", c.handle, p)
+			}
+		}
+		if n := strings.Count(e.logs.String(), `"msg":"sign-in refused","code":"identity_mismatch","client":"app","domain":"example.local"`); n != len(cases) {
+			t.Fatalf("%d log lines of identity_mismatch, want %d: %s", n, len(cases), e.logs.String())
+		}
+		// Only the first sign-in of alice has a session; bob has none.
+		now := time.Now().UnixMilli()
+		if n, err := e.db.EndSubjectSessions(ctx, alice, now); err != nil || n != 1 {
+			t.Fatalf("sessions of alice: %d, %v; want 1", n, err)
+		}
+		if n, err := e.db.EndSubjectSessions(ctx, bob, now); err != nil || n != 0 {
+			t.Fatalf("sessions of bob: %d, %v; want 0", n, err)
+		}
+	})
+
+	t.Run("handle absent", func(t *testing.T) {
+		e := setup(t)
+		b := e.browser()
+		r, resp, page := signIn(e, b, "bob@example.local", bobID, "")
+		completes(e, "no handle", r, resp, page, bob)
+		if c := identityCookieOf(resp); c != nil {
+			t.Fatalf("identity cookie %+v, want none", c)
+		}
+		if got := b.remembered(); got != "" {
+			t.Fatalf("remembered %q", got)
+		}
+	})
+
+	t.Run("domain only", func(t *testing.T) {
+		e := setup(t)
+		// The handle does not matter: the request has no user.
+		for _, h := range []string{"bob", "", "alice@" + other} {
+			b := e.browser()
+			r, resp, page := signIn(e, b, "Example.Local", aliceID, h)
+			completes(e, "handle "+h, r, resp, page, alice)
+			if c := identityCookieOf(resp); c == nil || c.Value != "example.local" {
+				t.Fatalf("handle %q: identity cookie %+v", h, c)
+			}
+		}
+	})
 }
 
 // The person who signs in gets the code, not the program that started the

@@ -357,6 +357,17 @@ func linkKeysRefusedPage(app, reason string) view {
 	return v
 }
 
+// identityMismatchPage is the page of a sign-in that LinkKeys completed for
+// the user handle, not for the identity requested that the person asked
+// for. LinkKeys can still have a session of another person on this device;
+// domain is the LinkKeys domain where the person signs out.
+func identityMismatchPage(app, handle, requested, domain string) view {
+	return problem(stepLinkKeys, app, "LinkKeys signed you in as "+handle+", not "+requested,
+		"You asked to sign in as "+requested+", but LinkKeys sent back "+handle+
+			". LinkKeys can still have the session of another person on this device. linkchain stopped the sign-in to keep your account safe.",
+		"Sign out of LinkKeys at "+domain+", then start the sign-in again in "+view{App: app}.AppName()+".")
+}
+
 func linkKeysFailedPage(app string) view {
 	return problem(stepLinkKeys, app, "LinkKeys could not complete the sign-in",
 		"LinkKeys did not answer, or its answer was not complete.",

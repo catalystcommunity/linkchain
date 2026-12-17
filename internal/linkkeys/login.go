@@ -19,7 +19,8 @@ import (
 )
 
 // HandleClaim is an optional claim with a name for the user. linkchain uses it
-// only to show a name. It does not identify the user.
+// to show a name, and to refuse a sign-in when it names another user than
+// the one requested (HandleMatches). It does not identify the user.
 const HandleClaim = "handle"
 
 // LoginError is a failed login check. Code uses the TypeScript SDK names.
@@ -66,8 +67,45 @@ func (c *Client) dns() Resolver {
 
 // Identity is a parsed "username@domain" or "domain" input.
 type Identity struct {
-	Username string // a browser prefill hint only; never an identity
+	// Username is a browser prefill hint, and the user that the handle
+	// claim of the callback must name (HandleMatches). It never makes the
+	// identity: the identity is user_id@domain of the verified assertion.
+	Username string
 	Domain   string // lowercase
+}
+
+// HandleMatches reports whether the handle claim handle names the user
+// id.Username. A handle is "user" or "user@domain". The user parts must be
+// the same, and a domain of the handle must be id.Domain. Both comparisons
+// ignore the case of ASCII letters only. The result can only refuse a
+// sign-in; it never identifies the user.
+func HandleMatches(id Identity, handle string) bool {
+	user, domain, hasDomain := handle, "", false
+	if i := strings.LastIndexByte(handle, '@'); i >= 0 {
+		user, domain, hasDomain = handle[:i], handle[i+1:], true
+	}
+	return asciiEqualFold(user, id.Username) && (!hasDomain || asciiEqualFold(domain, id.Domain))
+}
+
+// asciiEqualFold is strings.EqualFold for ASCII letters only: a non-ASCII
+// character (for example the Kelvin sign) equals only itself.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 var (

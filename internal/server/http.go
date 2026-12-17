@@ -458,6 +458,16 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// LinkKeys can still have a session of another person (a shared
+	// computer) and send back that person with no prompt. When the person
+	// asked for a user, a handle claim that names another user stops the
+	// sign-in. This check only refuses: the subject stays user_id@domain of
+	// the verified assertion.
+	requested, _ := linkkeys.ParseIdentity(l.Identity)
+	if requested.Username != "" && v.Handle != "" && !linkkeys.HandleMatches(requested, v.Handle) {
+		finish(http.StatusForbidden, "identity_mismatch", identityMismatchPage(app, v.Handle, l.Identity, l.Domain))
+		return
+	}
 	subject, err := s.subject(ctx, l.Client, v)
 	if err != nil {
 		finish(http.StatusForbidden, "subject_not_permitted", err.(*pageErr).v)
@@ -483,9 +493,11 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	s.log().Info("sign-in", "sub", subject, "client", l.Client, "sid", sess.SID, "user_id", v.UserID, "domain", v.Domain)
 	// Remember the identity for the next start in this browser: the identity
 	// of the LinkKeys request, whose domain the assertion verified. The
-	// handle claim is only a display name, so it is not used. A sign-in
-	// with another identity replaces the cookie.
-	if l.Identity != "" {
+	// handle claim does not give the value. A sign-in with another identity
+	// replaces the cookie. When the request has a user, the cookie needs a
+	// handle claim that confirms that user (checked above): LinkKeys can
+	// keep the claim back, and then nothing confirms the user.
+	if l.Identity != "" && (requested.Username == "" || v.Handle != "") {
 		setIdentityCookie(w, l.Identity)
 	}
 	if l.ReturnURL != "" {
