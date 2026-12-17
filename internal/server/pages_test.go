@@ -142,6 +142,10 @@ func TestPages(t *testing.T) {
 		{"LinkKeys refused", linkKeysRefusedPage("app", "nonce-mismatch"), "2 Sign in at LinkKeys", []string{
 			"LinkKeys did not verify the sign in", "Reason from LinkKeys: nonce-mismatch",
 			"<p>Start the sign-in again in app. If it happens again, ask the admin of linkchain for help.</p>"}},
+		{"identity mismatch", identityMismatchPage("app", "alice", "bob@example.local", "example.local"), "2 Sign in at LinkKeys", []string{
+			"<h1>LinkKeys signed you in as alice, not bob@example.local</h1>",
+			"You asked to sign in as bob@example.local, but LinkKeys sent back alice.",
+			"<p>Sign out of LinkKeys at example.local, then start the sign-in again in app.</p>"}},
 		{"LinkKeys failed", linkKeysFailedPage("app"), "2 Sign in at LinkKeys", []string{
 			"<h1>LinkKeys could not complete the sign-in</h1>", "<p>Wait a minute, then start the sign-in again in app.</p>"}},
 		{"not available", unavailablePage(stepConfirm, "app"), "1 Confirm here", []string{"<p>Wait a minute and try again.</p>"}},
@@ -215,6 +219,17 @@ func TestPageEscapes(t *testing.T) {
 	if strings.Contains(body, "<b>Eve</b>") || !strings.Contains(body, "&lt;b&gt;Eve&lt;/b&gt;") ||
 		strings.Contains(body, "<i>app</i>") {
 		t.Fatalf("not escaped:\n%s", body)
+	}
+	_, body = renderPage(t, identityMismatchPage(`<i>app</i>`, `<b>Eve</b>`, `"bob"@example.local`, `<u>example.local</u>`))
+	for _, raw := range []string{"<b>Eve</b>", `"bob"`, "<u>example.local</u>", "<i>app</i>"} {
+		if strings.Contains(body, raw) {
+			t.Fatalf("%s not escaped:\n%s", raw, body)
+		}
+	}
+	for _, esc := range []string{"&lt;b&gt;Eve&lt;/b&gt;", "&#34;bob&#34;@example.local", "&lt;u&gt;example.local&lt;/u&gt;", "&lt;i&gt;app&lt;/i&gt;"} {
+		if !strings.Contains(body, esc) {
+			t.Fatalf("no %s:\n%s", esc, body)
+		}
 	}
 }
 
