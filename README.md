@@ -139,6 +139,20 @@ You need Go 1.27, a PostgreSQL, and the LinkKeys runtime file of an RP
 account (design section 17, D1). Keep the secret files outside the
 repository; this example uses `~/linkchain-dev`.
 
+The runtime file (design section 13, "The LinkKeys runtime file") is
+JSON:
+
+```json
+{"rp_domain": "example.local", "tcp_address": "rp.example.local:4987",
+ "fingerprints": ["<fp= value>"], "api_key": "<secret>"}
+```
+
+`fingerprints` are the `fp=` values of the DNS record
+`_linkkeys.<rp_domain>`, not a pin of the TLS key of the RP server: the
+RP server proves `rp_domain` with an ML-DSA signature by one of these
+keys. linkchain needs a LinkKeys release with post-quantum keys (LinkKeys
+PR 95); an older RP server cannot talk to it.
+
 1. Build the binary and make a signing key. `keygen` prints the kid of
    the key.
 
@@ -222,7 +236,10 @@ repository; this example uses `~/linkchain-dev`.
       ```
 
 A browser sign-in needs an https proxy at `LINKCHAIN_PUBLIC_URL` that
-forwards to the server. A CLI sign-in is not part of slice 1: a program
+forwards to the server. The LinkKeys IDP sends the browser back with a
+form POST to `/login/callback` (the field `encrypted_token` in the body),
+so the proxy must forward POST on that route. The callback cookies are
+`SameSite=None; Secure`: the post comes from the site of the IDP. A CLI sign-in is not part of slice 1: a program
 signs in with `begin-login` and `poll-login` (design section 8).
 
 The browser remembers the identity of the last sign-in (the cookie

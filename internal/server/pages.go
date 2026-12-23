@@ -4,11 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"html/template"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/catalystcommunity/linkchain/internal/linkkeys"
 )
 
 // The sign-in pages: one template with a section for each kind of page.
@@ -20,6 +24,7 @@ const (
 	pageCode      = "code"      // the one-time code for the app
 	pageDone      = "done"      // the app gets the credential by itself
 	pageForgotten = "forgotten" // the browser does not remember the identity now
+	pageAutoPost  = "post"      // posts the LinkKeys authorize request by itself
 	pageError     = "error"     // what happened and what to do
 )
 
@@ -106,6 +111,10 @@ const pageScript = `(function(){var b=document.getElementById("copy"),s=document
 	`navigator.clipboard.writeText(b.dataset.code).then(function(){b.textContent="Copied";s.textContent="The code is copied.";` +
 	`clearTimeout(t);t=setTimeout(function(){b.textContent="Copy code";s.textContent=""},2000)},fail)})})();`
 
+// postScript submits the form of the auto-post page. The CSP allows it by
+// the nonce of the page. Without scripts, the person selects the button.
+const postScript = `document.getElementById("lk-authorize").submit();`
+
 // pageMark is the mark of linkchain: two linked rings.
 const pageMark = `<svg class="mark" viewBox="3 2 30 20" width="30" height="20" aria-hidden="true" focusable="false">` +
 	`<path d="M19.53 7.38A8 8 0 1 1 16.08 4.62"/><path d="M16.47 16.62A8 8 0 1 1 19.92 19.38"/></svg>`
@@ -160,6 +169,13 @@ var page = template.Must(template.New("p").Parse(`<!doctype html>
 <p class="actions"><button type="button" class="btn" id="copy" data-code="{{.Code}}">Copy code</button><span class="quiet" id="copy-status" role="status"></span></p>
 <p class="quiet">The code works one time, for the next {{.Life}}. Do not give it to anyone else: with it, they get your sign-in.</p>
 <script nonce="{{.Nonce}}">` + pageScript + `</script>
+{{- else if eq .Kind "post"}}
+<h1>Continue to LinkKeys</h1>
+<form method="post" action="{{.Action}}" id="lk-authorize">
+{{- range .Fields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}
+<p>linkchain sends you to LinkKeys to sign in to {{.AppName}}.</p>
+<button type="submit" class="btn primary">Continue to LinkKeys</button></form>
+<script nonce="{{.Nonce}}">` + postScript + `</script>
 {{- else if eq .Kind "done"}}
 <h1>You are signed in</h1>
 <p>You can close this tab. {{.AppName}} has your sign-in.</p>
@@ -208,10 +224,17 @@ type view struct {
 	// Back is the return_url, which begin-login checked against the
 	// redirect_uris of the audience.
 	Back template.URL
+	// Action is the LinkKeys authorize entry, and Fields the request that
+	// the form posts to it (auto-post page).
+	Action string
+	Fields []formField
 	// Set by render.
 	Groups []string
 	Nonce  string
 }
+
+// formField is a hidden field of a form.
+type formField struct{ Name, Value string }
 
 // step is an item of the step indicator.
 type step struct {
@@ -292,15 +315,30 @@ func render(w http.ResponseWriter, code int, v view) {
 	// form-action allows https: because the form post answers with a
 	// redirect to the LinkKeys domain of the person.
 	csp := "default-src 'none'; style-src " + pageStyleHash + "; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
-	if v.Kind == pageCode {
-		// The Copy button needs the one inline script that has this nonce.
+	if v.Kind == pageCode || v.Kind == pageAutoPost {
+		// The Copy button, or the submit of the auto-post form, needs the
+		// one inline script that has this nonce.
 		v.Nonce = randomToken()
-		v.Groups = codeGroups(v.Code)
 		csp += "; script-src 'nonce-" + v.Nonce + "'"
+	}
+	if v.Kind == pageCode {
+		v.Groups = codeGroups(v.Code)
 	}
 	h.Set("Content-Security-Policy", csp)
 	w.WriteHeader(code)
 	page.Execute(w, v)
+}
+
+// autoPostPage is the page that posts the LinkKeys authorize request a by
+// itself: a request too large for a redirect URL (linkkeys.Authorize).
+func autoPostPage(app string, a linkkeys.Authorize) view {
+	v := view{Kind: pageAutoPost, Step: stepLinkKeys, App: app, Title: "Continue to LinkKeys", Action: a.Action}
+	for _, name := range slices.Sorted(maps.Keys(a.Form)) {
+		for _, value := range a.Form[name] {
+			v.Fields = append(v.Fields, formField{name, value})
+		}
+	}
+	return v
 }
 
 // problem is an error page.

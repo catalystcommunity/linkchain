@@ -19,12 +19,12 @@ func TestLiveRP(t *testing.T) {
 	}
 	c := &Client{RP: NewRpClient(rt.Transport()), RPDomain: rt.RPDomain}
 	ctx := context.Background()
-	url, p, err := c.Begin(ctx, Identity{Username: "myuser", Domain: rt.RPDomain}, "https://linkchain."+rt.RPDomain+"/login/callback")
+	a, p, err := c.Begin(ctx, Identity{Username: "myuser", Domain: rt.RPDomain}, "https://linkchain."+rt.RPDomain+"/login/callback")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(url, "/auth/authorize?") || !strings.Contains(url, "signed_request=") || p.State == "" {
-		t.Fatalf("redirect = %s", url)
+	if !strings.HasSuffix(a.Action, "/auth/authorize") || a.Form.Get("signed_request") == "" || p.State == "" {
+		t.Fatalf("authorize = %+v", a)
 	}
 	keys, err := c.DomainKeys(ctx, rt.RPDomain)
 	if err != nil {

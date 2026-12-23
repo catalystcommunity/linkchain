@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/catalystcommunity/linkchain/internal/linkkeys"
 	"github.com/catalystcommunity/linkchain/internal/store"
 )
 
@@ -130,6 +132,13 @@ func TestPages(t *testing.T) {
 			"The code works one time, for the next 10 minutes.",
 			`b.textContent="Copied"`, `2000)`}},
 		{"done", donePage("app"), "3 Back to app", []string{"<h1>You are signed in</h1>", "You can close this tab."}},
+		{"auto-post to LinkKeys", autoPostPage("app", linkkeys.Authorize{Action: "https://idp.example.local/lk/auth/authorize",
+			Form: url.Values{"username": {"alice"}, "signed_request": {`sr_"<x>&`}}}), "2 Sign in at LinkKeys", []string{
+			"<h1>Continue to LinkKeys</h1>",
+			`<form method="post" action="https://idp.example.local/lk/auth/authorize" id="lk-authorize">` +
+				`<input type="hidden" name="signed_request" value="sr_&#34;&lt;x&gt;&amp;"><input type="hidden" name="username" value="alice">`,
+			`<button type="submit" class="btn primary">Continue to LinkKeys</button></form>`,
+			`document.getElementById("lk-authorize").submit();`}},
 		{"domain not allowed", domainPage(stepLinkKeys, "app", "evil.example"), "2 Sign in at LinkKeys", []string{
 			"People of evil.example cannot sign in to app yet.", "<p>Ask the admin of linkchain to add evil.example.</p>"}},
 		{"link already used", linkUsedPage("app"), "1 Confirm here", []string{

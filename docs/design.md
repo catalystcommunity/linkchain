@@ -137,14 +137,17 @@ The signature is post-quantum by default: ML-DSA-44 (FIPS 204), JWS
   opaque handle in an `HttpOnly` cookie is permitted.
 - Do not use the composite (hybrid) EdDSA and ML-DSA signatures until
   their IETF document is an RFC.
-- LinkKeys moves to post-quantum signatures. linkchain does not check
-  LinkKeys signatures itself: the LinkKeys RP server checks them
-  (`Rp/verify-assertion`). So linkchain accepts the result of the RP for
-  Ed25519 and for ML-DSA. A rule that refuses Ed25519 for a domain needs
-  an RP operation that reports the algorithm. Add that rule when the RP
-  has the operation. These parts stay Ed25519 for now: the pin of the RP
-  TLS key, the LinkKeys act-as signatures, and the NATS user JWT
-  (section 10).
+- LinkKeys is post-quantum (LinkKeys PR 95): it signs with ML-DSA-65,
+  and it encrypts the sealed tokens and the callback boxes with X-Wing.
+  An Ed25519 signature verifies only before 2027-01-21. Old and new
+  LinkKeys peers cannot talk to each other, so linkchain uses the
+  LinkKeys Go regular-RP SDK (`sdks/regular-rp/go`) at the version of the
+  release. linkchain does not check LinkKeys signatures itself: the
+  LinkKeys RP server checks them (`Rp/verify-assertion`).
+- The RP connection pins no TLS key (section 13, "The LinkKeys runtime
+  file"). The RP server proves its domain with an ML-DSA signature by a
+  key of the `fp=` set of its DNS record. The NATS user JWT stays
+  Ed25519 (section 10).
 
 ### 4.3 Keys, key IDs, and the JWKS
 
@@ -417,7 +420,7 @@ no compatibility forms).
 `mint` takes no scopes. Scopes come from roles at exchange time. `mint`
 refuses `user:` subjects.
 
-HTTP routes outside the contract: `/login/start`, `/login/forget`, `/login/callback`,
+HTTP routes outside the contract: `/login/start`, `/login/forget`, `/login/callback` (POST, section 8.1),
 `/jwks/<audience>.json`, `/.well-known/jwks.json`, `/healthz`, `/readyz`.
 
 Names: do not name an operation with a keyword of a client language (for
@@ -467,6 +470,25 @@ linkchain keeps the Magi flow as it is. The binding rules stay:
   with a known and allowed identity goes straight to LinkKeys.
 - A random cookie binds the browser to the callback. linkchain keeps only
   hashes of `login_id`, the start token, `lk_state`, and the cookie.
+- The start sends the browser to the LinkKeys authorize entry
+  (`<browser base>/auth/authorize`) with the signed request
+  (`signed_request`) and the user of the identity (`username`). A request
+  that fits in a URL of 2,000 bytes is a 303 redirect. A longer request
+  (an ML-DSA signed request is several kilobytes) is a page with a form
+  that posts the request (`POST /auth/authorize`,
+  `application/x-www-form-urlencoded`). A script with the nonce of the
+  CSP submits the form; without scripts, the person selects "Continue to
+  LinkKeys".
+- The IDP sends the result back with a form that posts itself:
+  `POST /login/callback?lk_state=…` with the field `encrypted_token` in
+  an `application/x-www-form-urlencoded` body. linkchain reads the token
+  only from the body, never from the query. `GET /login/callback` is
+  405.
+- That post is cross-site, and a browser does not send a `SameSite=Lax`
+  cookie with a cross-site POST. So each cookie that the callback reads
+  is `SameSite=None; Secure; HttpOnly`: the binding cookie
+  (`linkchain_login_…`, `Path=/login/callback`), `linkchain_identity`,
+  and `linkchain_account` (the identity check below).
 - `poll-login` gives the credential one time, with a one-time code. The
   code works until the login expires (`expires_ms` of `begin-login`).
 - A client can get the credential sealed to a one-time key (see below).
@@ -516,8 +538,9 @@ Remembered identity:
   identity replaces it.
 - linkchain also sets the cookie `linkchain_account`. The value is
   `user_id@domain` of the verified assertion, in lowercase.
-- The two cookies are `HttpOnly`, `Secure`, `SameSite=Lax`, and
-  `Path=/login`. They stay for 400 days. `POST /login/forget` deletes the
+- The two cookies are `HttpOnly`, `Secure`, `SameSite=None`, and
+  `Path=/login`: the callback reads them on the cross-site POST of the
+  IDP. They stay for 400 days. `POST /login/forget` deletes the
   two cookies. The cookies have no authority. `linkchain_identity` only
   fills in the identity. `linkchain_account` only lets linkchain refuse a
   sign-in (see below).
@@ -566,7 +589,8 @@ Remembered identity:
 
   Then the GET does the same work as `POST /login/start`: it marks the
   start link used, sets the binding cookie, signs the LinkKeys request,
-  and redirects with 303. The two routes use one code path.
+  and sends the browser to LinkKeys (a 303 redirect, or the form that
+  posts itself, as above). The two routes use one code path.
 - This does not open a login CSRF. The binding cookie goes to the
   browser that opened the start link, so only that browser can complete
   the callback. The code goes only to the `return_url`, which is a
@@ -832,6 +856,31 @@ The AAD stays `<owner>\n<system>`.
 | `LINKCHAIN_LEGACY_KEYS` | empty | slice 2 only (section 12.3): the path of Magi's public key file |
 | `LINKCHAIN_LEGACY_UNTIL` | empty | slice 2 only: the end of the legacy renewal (RFC 3339), required with `LINKCHAIN_LEGACY_KEYS` |
 | `LINKCHAIN_BOOTSTRAP_DOMAINS` | empty | comma-separated domains for `allowed_domains` of the audience `linkchain`, set at start only while it is empty |
+
+### The LinkKeys runtime file
+
+`LINKCHAIN_LINKKEYS_RUNTIME` names the private RP file of the LinkKeys
+application account `linkchain` (decision D1):
+
+```json
+{"rp_domain": "example.local", "tcp_address": "rp.example.local:4987",
+ "fingerprints": ["<fp= value>"], "api_key": "<secret>"}
+```
+
+- `rp_domain`: the RP domain. linkchain gives it to the SDK transport as
+  the domain that the RP server must prove. The assertion audience is
+  this domain.
+- `tcp_address`: host and port of the CSIL-RPC TCP endpoint of the RP
+  server (port 4987 when it has none).
+- `fingerprints`: the `fp=` values of the DNS record `_linkkeys.<rp_domain>`
+  (`v=lk1 fp=…`). They are not a pin of a TLS key. The transport uses
+  TLS 1.3 with a throwaway certificate of the server, no SPKI pin, and no
+  client certificate. Its first frame is the Handshake/bind. The server
+  answers with an ML-DSA signature over the TLS exporter of the
+  connection, by a key whose fingerprint is in this set. When the RP
+  domain changes its keys, copy the new `fp=` values of its DNS record.
+- `api_key`: the API key of the account. It goes in the envelope of each
+  call. An error never contains it.
 
 Migrations: ordered SQL files, embedded, with a table
 `schema_migrations`. One change in each file.

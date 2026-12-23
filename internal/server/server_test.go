@@ -172,15 +172,59 @@ func wantErr(t *testing.T, what string, err error, code int, text string) {
 
 // browser is a cookie-keeping HTTP client that does not follow redirects.
 type browser struct {
-	e  env
-	hc *http.Client
+	e   env
+	hc  *http.Client
+	jar *siteJar
 }
 
 func (e env) browser() *browser {
 	jar, _ := cookiejar.New(nil)
-	hc := &http.Client{Transport: e.hs.Client().Transport, Jar: jar,
+	sj := &siteJar{CookieJar: jar, none: map[string]bool{}}
+	hc := &http.Client{Transport: e.hs.Client().Transport, Jar: sj,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &browser{e, hc}
+	return &browser{e, hc, sj}
+}
+
+// siteJar is a cookie jar that acts as a browser does for a cross-site
+// POST: while crossSite is set, it sends only the cookies that were set
+// SameSite=None; Secure. A browser keeps back a SameSite=Lax cookie, and a
+// cookie with no SameSite (Lax by default), from a cross-site POST.
+type siteJar struct {
+	http.CookieJar
+	mu        sync.Mutex
+	none      map[string]bool // cookie name: set with SameSite=None; Secure
+	crossSite bool
+}
+
+func (j *siteJar) SetCookies(u *url.URL, cs []*http.Cookie) {
+	j.mu.Lock()
+	for _, c := range cs {
+		j.none[c.Name] = c.SameSite == http.SameSiteNoneMode && c.Secure
+	}
+	j.mu.Unlock()
+	j.CookieJar.SetCookies(u, cs)
+}
+
+func (j *siteJar) Cookies(u *url.URL) []*http.Cookie {
+	cs := j.CookieJar.Cookies(u)
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if !j.crossSite {
+		return cs
+	}
+	var out []*http.Cookie
+	for _, c := range cs {
+		if j.none[c.Name] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (j *siteJar) setCrossSite(on bool) {
+	j.mu.Lock()
+	j.crossSite = on
+	j.mu.Unlock()
 }
 
 // do sends a request for a public linkchain URL to the test server. headers
@@ -206,6 +250,17 @@ func (b *browser) do(method, publicURL string, form url.Values, headers ...strin
 	defer resp.Body.Close()
 	text, _ := io.ReadAll(resp.Body)
 	return resp, string(text)
+}
+
+// callback posts the callback form of the IDP to linkchain, as the
+// auto-submitting page of the IDP does: a cross-site POST of
+// encrypted_token in an application/x-www-form-urlencoded body. The
+// browser sends only its SameSite=None cookies (siteJar).
+func (b *browser) callback(cb fakelk.Callback) (*http.Response, string) {
+	b.e.t.Helper()
+	b.jar.setCrossSite(true)
+	defer b.jar.setCrossSite(false)
+	return b.do("POST", cb.URL, cb.Form, "Origin", "https://idp.example.local", "Sec-Fetch-Site", "cross-site")
 }
 
 func startToken(startURL string) string {
@@ -288,13 +343,13 @@ func redirectCode(t *testing.T, location, back string) string {
 
 // login runs a complete browser sign-in of the user userID of
 // example.local, and returns the callback URL used.
-func (e env) login(b *browser, r api.BeginLoginResponse, userID, handle string) (string, *http.Response, string) {
+func (e env) login(b *browser, r api.BeginLoginResponse, userID, handle string) (fakelk.Callback, *http.Response, string) {
 	e.t.Helper()
 	cb, err := e.d.Authorize(b.start(r.Url, ""), userID, handle)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	resp, page := b.do("GET", cb, nil)
+	resp, page := b.callback(cb)
 	return cb, resp, page
 }
 
@@ -318,7 +373,7 @@ func (e env) loginDirect(b *browser, r api.BeginLoginResponse, userID, handle st
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	return b.do("GET", cb, nil)
+	return b.callback(cb)
 }
 
 // signIn runs a whole sign-in of alice and gives the poll result with the
@@ -442,7 +497,7 @@ func TestLoginSuccessAndCredentialOnce(t *testing.T) {
 		!strings.Contains(logs, `"alg":"ML-DSA-44","kid":"`+e.keys.Signing.KID()+`"`) {
 		t.Fatalf("no token log line: %s", logs)
 	}
-	u, _ := url.Parse(cb)
+	u, _ := url.Parse(cb.URL)
 	for name, secret := range map[string]string{"credential": *p.Credential, "code": code, "login_id": r.LoginId,
 		"start token": startToken(r.Url), "lk_state": u.Query().Get("lk_state")} {
 		if strings.Contains(logs, secret) {
@@ -451,7 +506,7 @@ func TestLoginSuccessAndCredentialOnce(t *testing.T) {
 	}
 
 	t.Run("replayed callback", func(t *testing.T) {
-		resp, page := b.do("GET", cb, nil)
+		resp, page := b.callback(cb)
 		if resp.StatusCode != http.StatusConflict || !strings.Contains(page, "unknown or was already used") {
 			t.Fatalf("replay %d: %s", resp.StatusCode, page)
 		}
@@ -483,9 +538,9 @@ func TestOnlyHashesStored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, page := b.do("GET", cb, nil)
+	_, page := b.callback(cb)
 	code := pageCodeRE.FindString(page)
-	u, _ := url.Parse(cb)
+	u, _ := url.Parse(cb.URL)
 	state := u.Query().Get("lk_state")
 	l, err := e.db.LoginByID(context.Background(), store.Hash(r.LoginId))
 	if err != nil || cookie == "" || code == "" {
@@ -508,7 +563,7 @@ func TestCallbackFailures(t *testing.T) {
 	e := setup(t)
 
 	t.Run("wrong state", func(t *testing.T) {
-		resp, page := e.browser().do("GET", public+"/login/callback?lk_state=nope&encrypted_token=x", nil)
+		resp, page := e.browser().do("POST", public+"/login/callback?lk_state=nope", url.Values{"encrypted_token": {"x"}})
 		if resp.StatusCode != http.StatusConflict || !strings.Contains(page, "unknown or was already used") {
 			t.Fatalf("status %d: %s", resp.StatusCode, page)
 		}
@@ -519,7 +574,7 @@ func TestCallbackFailures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, page := e.browser().do("GET", cb, nil)
+		resp, page := e.browser().callback(cb)
 		if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "This browser did not start this sign in") {
 			t.Fatalf("status %d: %s", resp.StatusCode, page)
 		}
@@ -537,7 +592,7 @@ func TestCallbackFailures(t *testing.T) {
 			t.Fatalf("poll = %+v", p)
 		}
 		cb, _ := e.d.Authorize(idp, bobID, "carol")
-		if resp, page := b.do("GET", cb, nil); resp.StatusCode != http.StatusGone || !strings.Contains(page, "expired") {
+		if resp, page := b.callback(cb); resp.StatusCode != http.StatusGone || !strings.Contains(page, "expired") {
 			t.Fatalf("status %d: %s", resp.StatusCode, page)
 		}
 	})
@@ -586,6 +641,165 @@ func TestCallbackFailures(t *testing.T) {
 	})
 }
 
+// The IDP posts the callback: POST /login/callback with encrypted_token in
+// an application/x-www-form-urlencoded body, through the real handler. A
+// GET is not a callback route, and a token in the query does not count.
+func TestCallbackPost(t *testing.T) {
+	e := setup(t)
+
+	t.Run("form post completes", func(t *testing.T) {
+		r := e.begin("alice@example.local")
+		b := e.browser()
+		cb, err := e.d.Authorize(b.start(r.Url, ""), aliceID, "Alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u, _ := url.Parse(cb.URL); u.Path != "/login/callback" || u.Query().Get("lk_state") == "" || u.Query().Has("encrypted_token") {
+			t.Fatalf("callback URL %s", cb.URL)
+		}
+		// A GET of the callback URL with the token in the query: 405, and
+		// the login stays started.
+		withToken := cb.URL + "&encrypted_token=" + url.QueryEscape(cb.Form.Get("encrypted_token"))
+		if resp, page := b.do("GET", withToken, nil); resp.StatusCode != http.StatusMethodNotAllowed || pageCodeRE.MatchString(page) {
+			t.Fatalf("GET callback %d: %s", resp.StatusCode, page)
+		}
+		if p := e.poll(r.LoginId, 0); p.Status != "pending" {
+			t.Fatalf("poll after the GET = %+v", p)
+		}
+		resp, page := b.callback(cb)
+		code := pageCodeRE.FindString(page)
+		if resp.StatusCode != http.StatusOK || code == "" {
+			t.Fatalf("callback %d: %s", resp.StatusCode, page)
+		}
+		if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" || str(p.Subject) != "user:"+aliceID+"@example.local" {
+			t.Fatalf("poll = %+v", p)
+		}
+	})
+	t.Run("token only in the query", func(t *testing.T) {
+		r := e.begin("bob@example.local")
+		b := e.browser()
+		cb, err := e.d.Authorize(b.start(r.Url, ""), bobID, "Bob")
+		if err != nil {
+			t.Fatal(err)
+		}
+		withToken := cb.URL + "&encrypted_token=" + url.QueryEscape(cb.Form.Get("encrypted_token"))
+		resp, page := b.callback(fakelk.Callback{URL: withToken, Form: url.Values{}})
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "assertion-unverified") || pageCodeRE.MatchString(page) {
+			t.Fatalf("callback %d: %s", resp.StatusCode, page)
+		}
+		if p := e.poll(r.LoginId, 0); p.Status != "failed" || p.Credential != nil {
+			t.Fatalf("poll = %+v", p)
+		}
+	})
+}
+
+// The cookies that the cross-site callback POST needs are SameSite=None;
+// Secure: the binding cookie of the start and the remembered identity and
+// account. A browser sends only those on the POST of the IDP (siteJar).
+func TestCallbackCookiesSameSiteNone(t *testing.T) {
+	e := setup(t)
+	back := appSite + "/done"
+	r, err := e.client("").BeginLogin(context.Background(), api.BeginLoginRequest{Client: client, ReturnUrl: &back})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := e.browser()
+	b.do("GET", r.Url, nil)
+	resp, page := b.do("POST", public+"/login/start", url.Values{"t": {startToken(r.Url)}, "identity": {"alice@example.local"}}, "Origin", public)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("start post %d: %s", resp.StatusCode, page)
+	}
+	var binding *http.Cookie
+	for _, c := range resp.Cookies() {
+		if strings.HasPrefix(c.Name, "linkchain_login_") {
+			binding = c
+		}
+	}
+	if binding == nil || binding.SameSite != http.SameSiteNoneMode || !binding.Secure || !binding.HttpOnly ||
+		binding.Path != "/login/callback" || binding.MaxAge <= 0 {
+		t.Fatalf("binding cookie %+v: want SameSite=None; Secure; HttpOnly", binding)
+	}
+	if !strings.Contains(resp.Header.Get("Set-Cookie"), "SameSite=None") || !strings.Contains(resp.Header.Get("Set-Cookie"), "Secure") {
+		t.Fatalf("Set-Cookie %q", resp.Header.Get("Set-Cookie"))
+	}
+	cb, err := e.d.Authorize(resp.Header.Get("Location"), aliceID, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, page = b.callback(cb)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("callback %d: %s", resp.StatusCode, page)
+	}
+	redirectCode(t, resp.Header.Get("Location"), back)
+	wantRememberCookie(t, "identity", identityCookieOf(resp), "alice@example.local")
+	wantRememberCookie(t, "account", accountCookieOf(resp), aliceID+"@example.local")
+	if c := cookieOf(resp, binding.Name); c == nil || c.MaxAge >= 0 || c.SameSite != http.SameSiteNoneMode || !c.Secure {
+		t.Fatalf("binding cookie delete %+v", c)
+	}
+	for _, line := range resp.Header.Values("Set-Cookie") {
+		if !strings.Contains(line, "; Secure") || !strings.Contains(line, "; SameSite=None") {
+			t.Errorf("callback Set-Cookie %q: not SameSite=None; Secure", line)
+		}
+	}
+	// POST /login/forget deletes the two cookies with the same attributes.
+	resp, _ = b.do("POST", public+"/login/forget", url.Values{}, "Origin", public)
+	for _, name := range []string{"linkchain_identity", "linkchain_account"} {
+		if c := cookieOf(resp, name); c == nil || c.MaxAge >= 0 || c.SameSite != http.SameSiteNoneMode || !c.Secure {
+			t.Fatalf("forget %s: %+v", name, c)
+		}
+	}
+}
+
+var (
+	formActionRE = regexp.MustCompile(`<form method="post" action="([^"]+)" id="lk-authorize">`)
+	hiddenRE     = regexp.MustCompile(`<input type="hidden" name="([^"]+)" value="([^"]*)">`)
+)
+
+// A signed request too large for a URL (an ML-DSA signed request is
+// several kilobytes) goes to the IDP as a form POST: the start answers
+// with a page whose form posts signed_request and the other fields to the
+// authorize entry, and a script with the nonce of the CSP submits it.
+func TestStartAutoPost(t *testing.T) {
+	e := setup(t)
+	e.d.LongRequest = 4500
+	r := e.begin("alice@example.local")
+	b := e.browser()
+	b.do("GET", r.Url, nil)
+	resp, page := b.do("POST", public+"/login/start", url.Values{"t": {startToken(r.Url)}}, "Origin", public)
+	m := formActionRE.FindStringSubmatch(page)
+	if resp.StatusCode != http.StatusOK || m == nil || m[1] != "https://idp.example.local/lk/auth/authorize" {
+		t.Fatalf("start post %d: %s", resp.StatusCode, page)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	nonce := regexp.MustCompile(`script-src 'nonce-([A-Za-z0-9_-]+)'`).FindStringSubmatch(csp)
+	if nonce == nil || !strings.Contains(page, `<script nonce="`+nonce[1]+`">document.getElementById("lk-authorize").submit();</script>`) ||
+		!strings.Contains(csp, "form-action 'self' https:") || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("csp %q: %s", csp, page)
+	}
+	form := url.Values{}
+	for _, f := range hiddenRE.FindAllStringSubmatch(page, -1) {
+		form.Add(html.UnescapeString(f[1]), html.UnescapeString(f[2]))
+	}
+	if len(form.Get("signed_request")) != 4500 || form.Get("username") != "alice" || form.Get("nonce") == "" {
+		t.Fatalf("form %v", form)
+	}
+	if c := resp.Header.Get("Set-Cookie"); !strings.HasPrefix(c, "linkchain_login_") || !strings.Contains(c, "; SameSite=None") {
+		t.Fatalf("binding cookie %q", c)
+	}
+	cb, err := e.d.AuthorizeForm(html.UnescapeString(m[1]), form, "example.local", aliceID, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, page = b.callback(cb)
+	code := pageCodeRE.FindString(page)
+	if resp.StatusCode != http.StatusOK || code == "" {
+		t.Fatalf("callback %d: %s", resp.StatusCode, page)
+	}
+	if p := e.pollCode(r.LoginId, 0, code); p.Status != "complete" {
+		t.Fatalf("poll = %+v", p)
+	}
+}
+
 // The callback verifies the assertion with the identity domain and the
 // nonce that the start of this browser selected and stored.
 func TestCallbackUsesStoredDomainAndNonce(t *testing.T) {
@@ -602,7 +816,7 @@ func TestCallbackUsesStoredDomainAndNonce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, page := b.do("GET", cb, nil)
+		resp, page := b.callback(cb)
 		code := pageCodeRE.FindString(page)
 		if resp.StatusCode != 200 || code == "" {
 			t.Fatalf("callback %d: %s", resp.StatusCode, page)
@@ -614,18 +828,18 @@ func TestCallbackUsesStoredDomainAndNonce(t *testing.T) {
 		}
 	})
 	for name, tc := range map[string]struct {
-		run  func(b *browser, idp string) (string, error)
+		run  func(b *browser, idp string) (fakelk.Callback, error)
 		want string
 	}{
 		// The IDP asserts another allowed domain than the start selected.
-		"other domain asserted": {func(_ *browser, idp string) (string, error) {
+		"other domain asserted": {func(_ *browser, idp string) (fakelk.Callback, error) {
 			return e.d.AuthorizeFor(idp, other, bobID, "Bob")
 		}, "assertion-unverified"},
-		"domain changed after verification": {func(_ *browser, idp string) (string, error) {
+		"domain changed after verification": {func(_ *browser, idp string) (fakelk.Callback, error) {
 			e.d.Tamper = func(a *lk.IdentityAssertion) { a.Domain = other }
 			return e.d.Authorize(idp, aliceID, "Alice")
 		}, "domain-mismatch"},
-		"nonce": {func(_ *browser, idp string) (string, error) {
+		"nonce": {func(_ *browser, idp string) (fakelk.Callback, error) {
 			e.d.Tamper = func(a *lk.IdentityAssertion) { a.Nonce = "another-nonce" }
 			return e.d.Authorize(idp, aliceID, "Alice")
 		}, "nonce-mismatch"},
@@ -638,7 +852,7 @@ func TestCallbackUsesStoredDomainAndNonce(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resp, page := b.do("GET", cb, nil)
+			resp, page := b.callback(cb)
 			if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, tc.want) {
 				t.Fatalf("callback %d: %s", resp.StatusCode, page)
 			}
@@ -670,7 +884,7 @@ func TestAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	cb, _ := e.d.Authorize(idp, aliceID, "alice")
-	resp, page := b.do("GET", cb, nil)
+	resp, page := b.callback(cb)
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(page, "People of example.local cannot sign in to app") {
 		t.Fatalf("callback %d: %s", resp.StatusCode, page)
 	}
@@ -778,7 +992,7 @@ func TestMinimalBeginLogin(t *testing.T) {
 		t.Fatalf("IDP URL %s: no username hint", idp)
 	}
 	cb, _ := e.d.Authorize(idp, aliceID, "Alice")
-	_, page = b.do("GET", cb, nil)
+	_, page = b.callback(cb)
 	if p := e.pollCode(r.LoginId, 0, pageCodeRE.FindString(page)); p.Status != "complete" || p.Credential == nil {
 		t.Fatalf("poll = %+v", p)
 	}
@@ -873,11 +1087,12 @@ func identityCookieOf(resp *http.Response) *http.Cookie { return cookieOf(resp, 
 func accountCookieOf(resp *http.Response) *http.Cookie { return cookieOf(resp, "linkchain_account") }
 
 // wantRememberCookie checks that c sets value, with the attributes of the
-// remembered identity and account: HttpOnly, Secure, SameSite=Lax, Path
-// /login, and 400 days.
+// remembered identity and account: HttpOnly, Secure, SameSite=None, Path
+// /login, and 400 days. The callback is a cross-site POST of the IDP, and
+// the browser sends it only SameSite=None cookies.
 func wantRememberCookie(t *testing.T, what string, c *http.Cookie, value string) {
 	t.Helper()
-	if c == nil || c.Value != value || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode ||
+	if c == nil || c.Value != value || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteNoneMode ||
 		c.Path != "/login" || c.MaxAge != 400*24*60*60 {
 		t.Fatalf("%s: cookie %+v, want %q", what, c, value)
 	}
@@ -955,13 +1170,13 @@ func TestRememberedIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, page := b.do("GET", cb, nil)
+		resp, page := b.callback(cb)
 		if resp.StatusCode != http.StatusSeeOther {
 			t.Fatalf("callback %d: %s", resp.StatusCode, page)
 		}
 		redirectCode(t, resp.Header.Get("Location"), back)
 		c := identityCookieOf(resp)
-		if c == nil || c.Value != "alice@example.local" || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode ||
+		if c == nil || c.Value != "alice@example.local" || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteNoneMode ||
 			c.Path != "/login" || c.MaxAge != 400*24*60*60 {
 			t.Fatalf("identity cookie %+v", c)
 		}
@@ -987,7 +1202,8 @@ func TestRememberedIdentity(t *testing.T) {
 				binding = c
 			}
 		}
-		if binding == nil || binding.Value == "" || binding.Path != "/login/callback" || !binding.HttpOnly || !binding.Secure {
+		if binding == nil || binding.Value == "" || binding.Path != "/login/callback" || !binding.HttpOnly || !binding.Secure ||
+			binding.SameSite != http.SameSiteNoneMode {
 			t.Fatalf("binding cookie %+v", binding)
 		}
 		l, err := e.db.LoginByID(ctx, store.Hash(r.LoginId))
@@ -1002,7 +1218,7 @@ func TestRememberedIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, page := b.do("GET", cb, nil)
+		resp, page := b.callback(cb)
 		if resp.StatusCode != http.StatusSeeOther {
 			t.Fatalf("callback %d: %s", resp.StatusCode, page)
 		}
@@ -1041,7 +1257,7 @@ func TestRememberedIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, page = b.do("GET", cb, nil)
+		resp, page = b.callback(cb)
 		code := pageCodeRE.FindString(page)
 		if c := identityCookieOf(resp); resp.StatusCode != http.StatusOK || code == "" || c == nil || c.Value != "bob@example.local" {
 			t.Fatalf("callback %d, identity cookie %+v: %s", resp.StatusCode, c, page)
@@ -1142,7 +1358,7 @@ func TestRememberedIdentityNotHandle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, page := b.do("GET", cb, nil)
+		resp, page := b.callback(cb)
 		if resp.StatusCode != http.StatusSeeOther {
 			t.Fatalf("entered %q, handle %q: callback %d: %s", c.entered, c.handle, resp.StatusCode, page)
 		}
@@ -1188,7 +1404,7 @@ func TestCallbackIdentityMismatch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, page := b.do("GET", cb, nil)
+		resp, page := b.callback(cb)
 		return r, resp, page
 	}
 	// completes checks that the sign-in r completed for subject, and that it
@@ -1565,7 +1781,7 @@ func TestSignInPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, page = e.browser().do("GET", cb, nil)
+	resp, page = e.browser().callback(cb)
 	have("other browser", resp, page, http.StatusForbidden, "<h2>What to do</h2>",
 		"Start the sign-in again in app, and finish it in this browser.",
 		`<li aria-current="step"><span class="n">Step 2</span><span>Sign in at LinkKeys</span></li>`,

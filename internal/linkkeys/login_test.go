@@ -44,21 +44,26 @@ func setup(t *testing.T) env {
 	return env{d, &lk.Client{RP: lk.NewRpClient(rt.Transport()), RPDomain: rt.RPDomain, DNS: d}}
 }
 
+// begin begins a login of alice and gives the authorize request as a GET
+// URL.
 func (e env) begin(t *testing.T) (string, lk.Pending) {
 	t.Helper()
-	u, p, err := e.c.Begin(context.Background(), lk.Identity{Username: "alice", Domain: "example.local"}, "https://linkchain.example.local/login/callback")
+	a, p, err := e.c.Begin(context.Background(), lk.Identity{Username: "alice", Domain: "example.local"}, "https://linkchain.example.local/login/callback")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return u, p
+	return a.URL(), p
 }
 
-func token(t *testing.T, callback string) string {
-	u, err := url.Parse(callback)
-	if err != nil {
-		t.Fatal(err)
+// token is the encrypted token of the callback form that the IDP posts.
+// The callback URL never has it.
+func token(t *testing.T, cb fakelk.Callback) string {
+	t.Helper()
+	u, err := url.Parse(cb.URL)
+	if err != nil || u.Query().Has("encrypted_token") {
+		t.Fatalf("callback URL %q has the token", cb.URL)
 	}
-	return u.Query().Get("encrypted_token")
+	return cb.Form.Get("encrypted_token")
 }
 
 func code(err error) string {
@@ -91,6 +96,35 @@ func TestBeginAndComplete(t *testing.T) {
 	}
 	if v.UserID != "u-1" || v.Domain != "example.local" || v.Handle != "Alice" {
 		t.Fatalf("verified = %+v", v)
+	}
+}
+
+// A request that fits in a URL is a redirect. A longer one, as an ML-DSA
+// signed request is, must go to the IDP as a form POST with the same
+// fields.
+func TestAuthorizeRedirectOrPost(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	id := lk.Identity{Username: "alice", Domain: "example.local"}
+	short, _, err := e.c.Begin(ctx, id, "https://linkchain.example.local/login/callback")
+	if err != nil || !short.Redirect() || len(short.URL()) > lk.MaxRedirectURL {
+		t.Fatalf("short request %+v, %v: want a redirect", short, err)
+	}
+	e.d.LongRequest = 4500
+	long, p, err := e.c.Begin(ctx, id, "https://linkchain.example.local/login/callback")
+	if err != nil || long.Redirect() {
+		t.Fatalf("long request %+v, %v: want a form post", long, err)
+	}
+	if long.Action != "https://idp.example.local/lk/auth/authorize" || len(long.Form.Get("signed_request")) != 4500 ||
+		long.Form.Get("username") != "alice" || long.Form.Get("nonce") != p.Nonce {
+		t.Fatalf("form post %s %v", long.Action, long.Form)
+	}
+	cb, err := e.d.AuthorizeForm(long.Action, long.Form, "example.local", "u-1", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := e.c.Complete(ctx, p, token(t, cb)); err != nil || v.UserID != "u-1" {
+		t.Fatalf("verified = %+v, %v", v, err)
 	}
 }
 

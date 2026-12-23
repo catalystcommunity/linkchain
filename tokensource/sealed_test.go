@@ -148,7 +148,8 @@ func (s signInServer) signIn(credentialKey string) api.PollLoginResponse {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	resp, err = browser.Get(local(cb))
+	// The IDP posts the callback form.
+	resp, err = browser.PostForm(local(cb.URL), cb.Form)
 	if err != nil {
 		s.t.Fatal(err)
 	}

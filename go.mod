@@ -2,7 +2,10 @@ module github.com/catalystcommunity/linkchain
 
 go 1.27.0
 
-require github.com/jackc/pgx/v5 v5.11.0
+require (
+	github.com/catalystcommunity/linkkeys/sdks/regular-rp/go v0.0.0-20261222011202-bd13c3ae7c0f
+	github.com/jackc/pgx/v5 v5.11.0
+)
 
 require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
