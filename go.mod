@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/catalystcommunity/csilgen/transports/go v0.0.0-20260926220402-baec1dad191c
-	github.com/catalystcommunity/linkkeys/sdks/regular-rp/go v0.0.0-20261222011202-bd13c3ae7c0f
+	github.com/catalystcommunity/linkkeys/sdks/regular-rp/go v0.0.0-20261223043149-4db0c9bfb941
 	github.com/cloudflare/circl v1.6.5
 	github.com/jackc/pgx/v5 v5.11.0
 )
