@@ -1,5 +1,6 @@
 // Package fakelk is a fake LinkKeys domain for tests. It plays the RP server
-// over real pinned TLS and the IDP browser step, and signs handle claims
+// over real pinned TLS and the IDP browser step (the authorize entry and the
+// auto-posted callback form), and signs handle claims
 // with a real Ed25519 domain key.
 package fakelk
 
@@ -14,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -41,6 +43,9 @@ type Domain struct {
 	// NotApplication: sign-request answers with the RpError arm, as a
 	// LinkKeys server does for an account that is not an application account.
 	NotApplication bool
+	// LongRequest is the length of the signed requests of sign-request;
+	// zero gives short ones.
+	LongRequest int
 }
 
 // New starts a fake domain on a loopback TLS listener.
@@ -80,27 +85,46 @@ func (d *Domain) LookupTXT(_ context.Context, name string) ([]string, error) {
 	return nil, errors.New("no such record")
 }
 
-// Authorize plays the IDP: the user authenticates and the IDP redirects to
-// the signed callback URL with an encrypted token. It returns that URL.
-func (d *Domain) Authorize(idpURL, userID, handle string) (string, error) {
+// Callback is the auto-submitting form that the IDP sends back: the
+// browser POSTs Form (the field encrypted_token) to URL, the signed
+// callback URL.
+type Callback struct {
+	URL  string
+	Form url.Values
+}
+
+// Authorize plays the IDP for a GET of the authorize URL idpURL: the user
+// authenticates and the IDP posts an encrypted token to the signed
+// callback URL. It returns that post.
+func (d *Domain) Authorize(idpURL, userID, handle string) (Callback, error) {
 	return d.AuthorizeFor(idpURL, d.Name, userID, handle)
 }
 
 // AuthorizeFor is Authorize for a user of the identity domain domain: the
 // assertion names that domain, and its audience is still this RP domain.
-func (d *Domain) AuthorizeFor(idpURL, domain, userID, handle string) (string, error) {
+func (d *Domain) AuthorizeFor(idpURL, domain, userID, handle string) (Callback, error) {
 	u, err := url.Parse(idpURL)
 	if err != nil {
-		return "", err
+		return Callback{}, err
 	}
 	q := u.Query()
+	u.RawQuery = ""
+	return d.AuthorizeForm(u.String(), q, domain, userID, handle)
+}
+
+// AuthorizeForm is AuthorizeFor for a form POST of form to the authorize
+// entry action.
+func (d *Domain) AuthorizeForm(action string, form url.Values, domain, userID, handle string) (Callback, error) {
+	if u, err := url.Parse(action); err != nil || u.Scheme != "https" || !strings.HasSuffix(u.Path, "/auth/authorize") {
+		return Callback{}, fmt.Errorf("not an authorize entry: %s", action)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	req, ok := d.pending[q.Get("nonce")]
-	if !ok || q.Get("signed_request") == "" || req.CallbackUrl != q.Get("callback_url") {
-		return "", errors.New("unknown signed request")
+	req, ok := d.pending[form.Get("nonce")]
+	if !ok || form.Get("signed_request") != d.signed(req.Nonce) || req.CallbackUrl != form.Get("callback_url") {
+		return Callback{}, errors.New("unknown signed request")
 	}
-	delete(d.pending, q.Get("nonce"))
+	delete(d.pending, form.Get("nonce"))
 	d.n++
 	tok := fmt.Sprintf("enc_%d", d.n)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -108,11 +132,17 @@ func (d *Domain) AuthorizeFor(idpURL, domain, userID, handle string) (string, er
 		IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), AuthorizedClaims: []string{lk.HandleClaim},
 		Application: lk.ApplicationRef{SubjectUserId: "app-account", SubjectDomain: d.Name, ApplicationId: "linkchain"}}
 	d.handles[userID] = handle
-	cb, _ := url.Parse(req.CallbackUrl)
-	cq := cb.Query()
-	cq.Set("encrypted_token", tok)
-	cb.RawQuery = cq.Encode()
-	return cb.String(), nil
+	return Callback{URL: req.CallbackUrl, Form: url.Values{"encrypted_token": {tok}}}, nil
+}
+
+// signed is the signed request of the nonce: short, or LongRequest bytes
+// long, as an ML-DSA signed request is.
+func (d *Domain) signed(nonce string) string {
+	s := "sr_" + nonce[:8]
+	if d.LongRequest > len(s) {
+		s += strings.Repeat("x", d.LongRequest-len(s))
+	}
+	return s
 }
 
 func (d *Domain) SignRequest(_ context.Context, r lk.RpSignRequest) (lk.RpSignResponse, error) {
@@ -122,7 +152,7 @@ func (d *Domain) SignRequest(_ context.Context, r lk.RpSignRequest) (lk.RpSignRe
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pending[r.Nonce] = r
-	return lk.RpSignResponse{SignedRequest: "sr_" + r.Nonce[:8]}, nil
+	return lk.RpSignResponse{SignedRequest: d.signed(r.Nonce)}, nil
 }
 
 func (d *Domain) DecryptToken(_ context.Context, r lk.RpDecryptRequest) (lk.RpDecryptResponse, error) {

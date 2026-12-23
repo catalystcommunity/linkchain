@@ -86,10 +86,13 @@ Deployment. Keep the files out of the repository.
    (`LINKCHAIN_LINKKEYS_RUNTIME`, mounted at
    `/var/run/secrets/linkchain/linkkeys/runtime.json`): the private RP
    file of the LinkKeys application account `linkchain`, with its API key.
+   `fingerprints` are the `fp=` values of the DNS record
+   `_linkkeys.<rp_domain>` (design section 13, "The LinkKeys runtime
+   file"), not a TLS pin.
 
    ```json
    {"rp_domain": "example.local", "tcp_address": "rp.example.local:4987",
-    "fingerprints": ["REPLACE-WITH-64-HEX-CHARACTERS"], "api_key": "REPLACE-WITH-THE-API-KEY"}
+    "fingerprints": ["REPLACE-WITH-THE-FP-VALUES-OF-_linkkeys.example.local"], "api_key": "REPLACE-WITH-THE-API-KEY"}
    ```
 
    ```sh

@@ -39,7 +39,7 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("GET /login/start", s.startPage)
 	m.HandleFunc("POST /login/start", s.startPost)
 	m.HandleFunc("POST /login/forget", s.forget)
-	m.HandleFunc("GET /login/callback", s.callback)
+	m.HandleFunc("POST /login/callback", s.callback)
 	m.HandleFunc("GET /jwks/{file}", s.audienceJWKS)
 	m.HandleFunc("GET /.well-known/jwks.json", s.wellKnownJWKS)
 	return limitBody(s.withClientIP(m))
@@ -224,14 +224,28 @@ const accountCookie = "linkchain_account"
 const identityCookieAge = 400 * 24 * 60 * 60
 
 // setRememberCookie sets the cookie name (identityCookie or accountCookie)
-// to value; an empty value deletes it.
+// to value; an empty value deletes it. The IDP posts the callback from its
+// own site, and a cross-site POST carries only SameSite=None cookies, so
+// the callback reads these cookies (identityMismatch) only when they are
+// SameSite=None; Secure.
 func setRememberCookie(w http.ResponseWriter, name, value string) {
 	age := identityCookieAge
 	if value == "" {
 		age = -1
 	}
 	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/login", MaxAge: age,
-		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteNoneMode})
+}
+
+// setBindingCookie sets the binding cookie name of a started login to
+// value for age seconds; an empty value deletes it. It is SameSite=None;
+// Secure: the IDP posts the callback cross-site, and the callback needs it.
+func setBindingCookie(w http.ResponseWriter, name, value string, age int) {
+	if value == "" {
+		age = -1
+	}
+	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/login/callback", MaxAge: age,
+		HttpOnly: true, Secure: true, SameSite: http.SameSiteNoneMode})
 }
 
 // rememberedIdentity gives the identity of identityCookie when it is valid
@@ -360,8 +374,10 @@ func (s *Service) forget(w http.ResponseWriter, r *http.Request) {
 
 // toLinkKeys continues the pending login l with the checked identity id:
 // it marks the start link used, sets the binding cookie, signs the LinkKeys
-// request, and redirects to the IDP. POST /login/start and the GET with no
-// click (startPage) both use it.
+// request, and sends the browser to the IDP authorize entry: a 303
+// redirect when the request fits in a URL, else a page that posts the
+// request with an auto-submitting form. POST /login/start and the GET with
+// no click (startPage) both use it.
 func (s *Service) toLinkKeys(w http.ResponseWriter, r *http.Request, l store.Login, id linkkeys.Identity) {
 	ctx, app := r.Context(), l.Client
 	now := s.now()
@@ -376,7 +392,7 @@ func (s *Service) toLinkKeys(w http.ResponseWriter, r *http.Request, l store.Log
 		render(w, http.StatusServiceUnavailable, unavailablePage(stepConfirm, app))
 		return
 	}
-	idpURL, p, err := s.cfg.LinkKeys.Begin(ctx, id, s.cfg.PublicURL+"/login/callback")
+	authz, p, err := s.cfg.LinkKeys.Begin(ctx, id, s.cfg.PublicURL+"/login/callback")
 	stateHash := store.Hash(p.State)
 	if err == nil {
 		// Keep the selected identity domain and the nonce: the callback
@@ -395,18 +411,26 @@ func (s *Service) toLinkKeys(w http.ResponseWriter, r *http.Request, l store.Log
 			"Wait a minute, then start the sign-in again in "+l.Client+"."))
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName(stateHash), Value: binding, Path: "/login/callback",
-		MaxAge: int(time.UnixMilli(l.ExpiresMs).Sub(now).Seconds()) + 1, HttpOnly: true,
-		Secure: true, SameSite: http.SameSiteLaxMode,
-	})
+	setBindingCookie(w, cookieName(stateHash), binding, int(time.UnixMilli(l.ExpiresMs).Sub(now).Seconds())+1)
+	if !authz.Redirect() {
+		render(w, http.StatusOK, autoPostPage(app, authz))
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, idpURL, http.StatusSeeOther)
+	http.Redirect(w, r, authz.URL(), http.StatusSeeOther)
 }
 
+// callback serves POST /login/callback: the IDP page posts the field
+// encrypted_token (application/x-www-form-urlencoded) to the signed
+// callback URL, which has lk_state. The token comes only from the body,
+// never from the query. The post is cross-site, so the cookies that the
+// callback reads are SameSite=None (setBindingCookie, setRememberCookie).
 func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	state, enc := q.Get("lk_state"), q.Get("encrypted_token")
+	state := r.URL.Query().Get("lk_state")
+	enc := ""
+	if err := r.ParseForm(); err == nil {
+		enc = r.PostForm.Get("encrypted_token")
+	}
 	if state == "" || len(state) > 256 {
 		render(w, http.StatusBadRequest, problem(stepLinkKeys, "", "This sign-in callback is not complete",
 			"The address that brought you here has no sign-in state.", startAgain("")))
@@ -445,7 +469,7 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 			"Start the sign-in again in "+app+", and finish it in this browser."))
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: c.Name, Value: "", Path: "/login/callback", MaxAge: -1})
+	setBindingCookie(w, c.Name, "", 0)
 	if s.now().UnixMilli() >= l.ExpiresMs {
 		finish(http.StatusGone, "expired", problem(stepLinkKeys, app, "This sign-in expired",
 			"The sign-in expired before LinkKeys sent you back. A sign-in works for "+minutesText(LoginTTL)+".", startAgain(app)))

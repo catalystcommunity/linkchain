@@ -287,8 +287,12 @@ func TestRunServesSignIn(t *testing.T) {
 	if code, page := request(t, http.MethodGet, base+strings.TrimPrefix(r.Url, publicURL)); code != 200 || !strings.Contains(page, "Continue") {
 		t.Fatalf("start page: %d %s", code, page)
 	}
-	if code, _ := request(t, http.MethodGet, base+"/login/callback?lk_state=x"); code != http.StatusConflict {
+	// The IDP posts the callback; a GET is not the route.
+	if code, _ := request(t, http.MethodPost, base+"/login/callback?lk_state=x"); code != http.StatusConflict {
 		t.Fatalf("callback route: %d", code)
+	}
+	if code, _ := request(t, http.MethodGet, base+"/login/callback?lk_state=x"); code != http.StatusMethodNotAllowed {
+		t.Fatalf("callback GET: %d", code)
 	}
 	keys, err := loadKeys(env["LINKCHAIN_KEYS_DIR"])
 	if err != nil {

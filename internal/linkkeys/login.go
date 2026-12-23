@@ -178,13 +178,35 @@ type Pending struct {
 	CallbackURL string
 }
 
-// Begin signs a login request. It returns the IDP redirect URL and the
-// pending state. callbackURL must be https on the RP domain or a subdomain.
-func (c *Client) Begin(ctx context.Context, id Identity, callbackURL string) (string, Pending, error) {
+// MaxRedirectURL is the longest authorize URL that the login start sends
+// as a redirect. A longer request (an ML-DSA signed request is several
+// kilobytes) goes to the IDP as a form POST of an auto-submitting page:
+// browsers, proxies, and servers cut or refuse long URLs.
+const MaxRedirectURL = 2000
+
+// Authorize is the browser step to the IDP authorize entry: a form POST
+// (application/x-www-form-urlencoded) of Form to Action, or the same
+// request as a GET of URL when it is short enough (Redirect).
+type Authorize struct {
+	Action string // <browser base>/auth/authorize
+	Form   url.Values
+}
+
+// URL is the authorize request as a GET URL.
+func (a Authorize) URL() string { return a.Action + "?" + a.Form.Encode() }
+
+// Redirect reports whether the request fits in a redirect URL
+// (MaxRedirectURL); otherwise the browser must POST it.
+func (a Authorize) Redirect() bool { return len(a.URL()) <= MaxRedirectURL }
+
+// Begin signs a login request. It returns the IDP authorize request and
+// the pending state. callbackURL must be https on the RP domain or a
+// subdomain.
+func (c *Client) Begin(ctx context.Context, id Identity, callbackURL string) (Authorize, Pending, error) {
 	p := Pending{State: randomToken(), Nonce: randomToken(), Domain: id.Domain}
 	cb, err := c.callbackFor(callbackURL, p.State)
 	if err != nil {
-		return "", p, err
+		return Authorize{}, p, err
 	}
 	p.CallbackURL = cb
 	p.APIBase = c.BrowserBase(ctx, id.Domain)
@@ -194,11 +216,11 @@ func (c *Client) Begin(ctx context.Context, id Identity, callbackURL string) (st
 		RequestedClaims: &ClaimRequest{Required: []RequestedClaim{}, Optional: []RequestedClaim{{ClaimType: HandleClaim, Datatype: ClaimValueTypeText}}},
 	})
 	if err != nil {
-		return "", p, fmt.Errorf("linkkeys sign-request: %w", err)
+		return Authorize{}, p, fmt.Errorf("linkkeys sign-request: %w", err)
 	}
 	u, err := url.Parse(p.APIBase + "/auth/authorize")
 	if err != nil {
-		return "", p, err
+		return Authorize{}, p, err
 	}
 	q := url.Values{}
 	q.Set("callback_url", cb)
@@ -208,8 +230,7 @@ func (c *Client) Begin(ctx context.Context, id Identity, callbackURL string) (st
 	}
 	q.Set("relying_party", c.RPDomain)
 	q.Set("signed_request", signed.SignedRequest)
-	u.RawQuery = q.Encode()
-	return u.String(), p, nil
+	return Authorize{Action: u.String(), Form: q}, p, nil
 }
 
 func (c *Client) callbackFor(raw, state string) (string, error) {
