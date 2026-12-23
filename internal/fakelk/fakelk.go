@@ -1,15 +1,24 @@
-// Package fakelk is a fake LinkKeys domain for tests. It plays the RP server
-// over real pinned TLS and the IDP browser step (the authorize entry and the
-// auto-posted callback form), and signs handle claims
-// with a real Ed25519 domain key.
+// Package fakelk is a fake LinkKeys domain for tests. It plays the RP
+// server over the channel-bound TCP transport of the LinkKeys regular-RP
+// SDK, and the IDP browser step (the authorize entry and the auto-posted
+// callback form).
+//
+// The RP server is a TLS 1.3 server with a throwaway certificate. The first
+// frame of each connection must be Handshake/bind. The server answers it
+// with a proof: an ML-DSA-65 signature by its domain key over the TLS
+// exporter (regularrp.BindingPayload). The fingerprint of that key is the
+// fp= value of the _linkkeys record of the domain (Pins, LookupTXT). Only
+// then does it serve Rp calls, each with the API key in the envelope.
 package fakelk
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
 	"math/big"
@@ -20,24 +29,38 @@ import (
 	"testing"
 	"time"
 
+	rpctransport "github.com/catalystcommunity/csilgen/transports/go"
+	regularrp "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go"
+	api "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go/generated"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+
 	lk "github.com/catalystcommunity/linkchain/internal/linkkeys"
 )
 
 // Domain is a fake LinkKeys domain that is also the RP server.
 type Domain struct {
-	Name    string
-	APIKey  string
-	Addr    string
-	Pins    []string
-	key     ed25519.PrivateKey
-	keyID   string
+	Name   string
+	APIKey string
+	Addr   string
+	// Pins is the fp= set of the _linkkeys DNS record of the domain: the
+	// fingerprint of the ML-DSA-65 domain key that proves the binding.
+	Pins []string
+	key  *mldsa65.PrivateKey
+	pub  []byte
+
 	mu      sync.Mutex
-	pending map[string]lk.RpSignRequest // nonce -> signed request
-	tokens  map[string]lk.IdentityAssertion
+	pending map[string]api.RpSignRequest // signed request -> request
+	tokens  map[string]api.IdentityAssertion
 	handles map[string]string // user id -> handle
 	n       int
+	binds   int      // connections that began with Handshake/bind
+	calls   []string // service/op of each frame after a bind
+
+	// ProofDomain, when not empty, is the domain that the bind proof names
+	// instead of Name: a server that proves another domain.
+	ProofDomain string
 	// Tamper changes an assertion before verify-assertion returns it.
-	Tamper func(*lk.IdentityAssertion)
+	Tamper func(*api.IdentityAssertion)
 	// Unverified makes verify-assertion report verified=false.
 	Unverified bool
 	// NotApplication: sign-request answers with the RpError arm, as a
@@ -48,12 +71,10 @@ type Domain struct {
 	LongRequest int
 }
 
-// New starts a fake domain on a loopback TLS listener.
+// New starts a fake domain on a loopback TLS 1.3 listener.
 func New(t testing.TB, name string) *Domain {
 	t.Helper()
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	pub, key, err := mldsa65.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,17 +82,62 @@ func New(t testing.TB, name string) *Domain {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); l.Close() })
-	d := &Domain{Name: name, APIKey: "test-api-key", Addr: l.Addr().String(), Pins: []string{lk.Fingerprint(pub)},
-		key: priv, keyID: "dk1", pending: map[string]lk.RpSignRequest{}, tokens: map[string]lk.IdentityAssertion{}, handles: map[string]string{}}
-	go lk.Serve(ctx, l, tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, d.APIKey, d)
+	t.Cleanup(func() { l.Close() })
+	d := &Domain{Name: name, APIKey: "test-api-key", Addr: l.Addr().String(), key: key, pub: pub.Bytes(),
+		pending: map[string]api.RpSignRequest{}, tokens: map[string]api.IdentityAssertion{}, handles: map[string]string{}}
+	d.Pins = []string{regularrp.Fingerprint(d.pub)}
+	cfg := &tls.Config{Certificates: []tls.Certificate{throwawayCert(t)}, MinVersion: tls.VersionTLS13}
+	go d.serve(tls.NewListener(l, cfg))
 	return d
+}
+
+// throwawayCert is a self-signed certificate, as a LinkKeys TCP endpoint
+// has. Nothing pins it: the binding proves the domain.
+func throwawayCert(t testing.TB) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "throwaway"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
 // Runtime returns the RP connection settings for this domain.
 func (d *Domain) Runtime() lk.Runtime {
 	return lk.Runtime{RPDomain: d.Name, TCPAddress: d.Addr, Fingerprints: d.Pins, APIKey: d.APIKey}
+}
+
+// Client returns a login client for this domain through the real SDK
+// transport, with this domain as its DNS.
+func (d *Domain) Client(t testing.TB) *lk.Client {
+	t.Helper()
+	c, err := d.Runtime().Client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.DNS = d
+	return c
+}
+
+// Binds is the number of connections that began with a Handshake/bind
+// frame, and Calls is the service/op of each frame after a bind.
+func (d *Domain) Binds() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.binds
+}
+
+// Calls gives the service/op of each frame that came after a bind.
+func (d *Domain) Calls() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.calls...)
 }
 
 // LookupTXT serves _linkkeys and _linkkeys_apis records for the domain.
@@ -83,6 +149,142 @@ func (d *Domain) LookupTXT(_ context.Context, name string) ([]string, error) {
 		return []string{"v=lk1 tcp=" + d.Addr + " https=idp." + d.Name + "/lk"}, nil
 	}
 	return nil, errors.New("no such record")
+}
+
+func (d *Domain) serve(l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		go d.conn(c.(*tls.Conn))
+	}
+}
+
+// conn serves one connection: the bind, then Rp calls until the client
+// closes it.
+func (d *Domain) conn(c *tls.Conn) {
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(30 * time.Second))
+	if err := c.Handshake(); err != nil {
+		return
+	}
+	carrier, err := rpctransport.NewStreamCarrierWithMaxFrame(c, 1<<20)
+	if err != nil {
+		return
+	}
+	send := func(r rpctransport.RpcResponse) error {
+		b, err := r.Encode()
+		if err != nil {
+			return err
+		}
+		return carrier.SendFrame(b)
+	}
+	frame, err := carrier.RecvFrame()
+	if err != nil || frame == nil {
+		return
+	}
+	req, err := rpctransport.DecodeRpcRequest(frame)
+	if err != nil || req.Service != "Handshake" || req.Op != "bind" {
+		// No call before the bind.
+		send(rpctransport.NewRpcResponseTransportError(rpctransport.StatusForbidden, "the first frame must be Handshake/bind"))
+		return
+	}
+	proof, err := d.proof(c, req.Payload)
+	if err != nil {
+		send(rpctransport.NewRpcResponseTransportError(rpctransport.StatusMalformedEnvelope, err.Error()))
+		return
+	}
+	if send(rpctransport.NewRpcResponseOk("ChannelBindResponse", proof)) != nil {
+		return
+	}
+	d.mu.Lock()
+	d.binds++
+	d.mu.Unlock()
+	for {
+		frame, err := carrier.RecvFrame()
+		if err != nil || frame == nil {
+			return
+		}
+		req, err := rpctransport.DecodeRpcRequest(frame)
+		if err != nil {
+			send(rpctransport.NewRpcResponseTransportError(rpctransport.StatusMalformedEnvelope, err.Error()))
+			return
+		}
+		d.mu.Lock()
+		d.calls = append(d.calls, req.Service+"/"+req.Op)
+		d.mu.Unlock()
+		if send(d.call(req)) != nil {
+			return
+		}
+	}
+}
+
+// proof answers a bind request: the server proof over the exporter of the
+// TLS session c.
+func (d *Domain) proof(c *tls.Conn, payload []byte) ([]byte, error) {
+	if _, err := api.DecodeChannelBindRequest(payload); err != nil {
+		return nil, err
+	}
+	state := c.ConnectionState()
+	exporter, err := state.ExportKeyingMaterial(regularrp.ChannelBindingExporterLabel, nil, regularrp.ChannelBindingExporterLen)
+	if err != nil {
+		return nil, err
+	}
+	domain := d.Name
+	if d.ProofDomain != "" {
+		domain = d.ProofDomain
+	}
+	role := api.ChannelBindingRoleServer
+	sig := make([]byte, mldsa65.SignatureSize)
+	if err := mldsa65.SignTo(d.key, regularrp.BindingPayload(domain, role, exporter), nil, true, sig); err != nil {
+		return nil, err
+	}
+	return api.EncodeChannelBindResponse(api.ChannelBindResponse{ServerProof: api.ChannelBindingProof{
+		Domain: domain, Role: role, Algorithm: regularrp.AlgorithmMlDsa65, PublicKey: d.pub, Signature: sig}})
+}
+
+// call answers one Rp call. A call without the API key gets the status
+// unauthenticated.
+func (d *Domain) call(req rpctransport.RpcRequest) rpctransport.RpcResponse {
+	if req.Auth == nil || *req.Auth != d.APIKey {
+		return rpctransport.NewRpcResponseTransportError(rpctransport.StatusUnauthenticated, "unauthenticated")
+	}
+	variant, out, err := d.dispatch(req.Service+"/"+req.Op, req.Payload)
+	if err != nil {
+		return rpctransport.NewRpcResponseTransportError(rpctransport.StatusInternal, err.Error())
+	}
+	return rpctransport.NewRpcResponseOk(variant, out)
+}
+
+func (d *Domain) dispatch(name string, b []byte) (string, []byte, error) {
+	switch name {
+	case "Rp/sign-request":
+		q, err := api.DecodeRpSignRequest(b)
+		if err != nil {
+			return "", nil, err
+		}
+		return api.EncodeRpSignRequestReply(d.SignRequest(q))
+	case "Rp/decrypt-token":
+		q, err := api.DecodeRpDecryptRequest(b)
+		if err != nil {
+			return "", nil, err
+		}
+		return api.EncodeRpDecryptTokenReply(d.DecryptToken(q))
+	case "Rp/verify-assertion":
+		q, err := api.DecodeRpVerifyRequest(b)
+		if err != nil {
+			return "", nil, err
+		}
+		return api.EncodeRpVerifyAssertionReply(d.VerifyAssertion(q))
+	case "Rp/userinfo-fetch":
+		q, err := api.DecodeRpUserInfoRequest(b)
+		if err != nil {
+			return "", nil, err
+		}
+		return api.EncodeRpUserinfoFetchReply(d.UserinfoFetch(q))
+	}
+	return "", nil, errors.New("unknown operation " + name)
 }
 
 // Callback is the auto-submitting form that the IDP sends back: the
@@ -113,24 +315,25 @@ func (d *Domain) AuthorizeFor(idpURL, domain, userID, handle string) (Callback, 
 }
 
 // AuthorizeForm is AuthorizeFor for a form POST of form to the authorize
-// entry action.
+// entry action (POST /auth/authorize with signed_request and username).
+// The signed request names the callback URL and the nonce.
 func (d *Domain) AuthorizeForm(action string, form url.Values, domain, userID, handle string) (Callback, error) {
 	if u, err := url.Parse(action); err != nil || u.Scheme != "https" || !strings.HasSuffix(u.Path, "/auth/authorize") {
 		return Callback{}, fmt.Errorf("not an authorize entry: %s", action)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	req, ok := d.pending[form.Get("nonce")]
-	if !ok || form.Get("signed_request") != d.signed(req.Nonce) || req.CallbackUrl != form.Get("callback_url") {
+	req, ok := d.pending[form.Get("signed_request")]
+	if !ok {
 		return Callback{}, errors.New("unknown signed request")
 	}
-	delete(d.pending, form.Get("nonce"))
+	delete(d.pending, form.Get("signed_request"))
 	d.n++
 	tok := fmt.Sprintf("enc_%d", d.n)
 	now := time.Now().UTC().Truncate(time.Second)
-	d.tokens[tok] = lk.IdentityAssertion{UserId: userID, Domain: domain, Audience: d.Name, Nonce: req.Nonce,
+	d.tokens[tok] = api.IdentityAssertion{UserId: userID, Domain: domain, Audience: d.Name, Nonce: req.Nonce,
 		IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), AuthorizedClaims: []string{lk.HandleClaim},
-		Application: lk.ApplicationRef{SubjectUserId: "app-account", SubjectDomain: d.Name, ApplicationId: "linkchain"}}
+		Application: api.ApplicationRef{SubjectUserId: "app-account", SubjectDomain: d.Name, ApplicationId: "linkchain"}}
 	d.handles[userID] = handle
 	return Callback{URL: req.CallbackUrl, Form: url.Values{"encrypted_token": {tok}}}, nil
 }
@@ -145,78 +348,60 @@ func (d *Domain) signed(nonce string) string {
 	return s
 }
 
-func (d *Domain) SignRequest(_ context.Context, r lk.RpSignRequest) (lk.RpSignResponse, error) {
+func (d *Domain) SignRequest(r api.RpSignRequest) (api.RpSignResponse, error) {
 	if d.NotApplication {
-		return lk.RpSignResponse{}, &lk.Fault{RpError: lk.RpError{Code: lk.RpErrorCodeNotApplicationAccount, Message: "the account is not an application account"}}
+		return api.RpSignResponse{}, &api.RPCApplicationError[api.RpError]{Value: api.RpError{Code: api.RpErrorCodeNotApplicationAccount, Message: "the account is not an application account"}}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.pending[r.Nonce] = r
-	return lk.RpSignResponse{SignedRequest: d.signed(r.Nonce)}, nil
+	s := d.signed(r.Nonce)
+	d.pending[s] = r
+	return api.RpSignResponse{SignedRequest: s}, nil
 }
 
-func (d *Domain) DecryptToken(_ context.Context, r lk.RpDecryptRequest) (lk.RpDecryptResponse, error) {
+func (d *Domain) DecryptToken(r api.RpDecryptRequest) (api.RpDecryptResponse, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, ok := d.tokens[r.EncryptedToken]; !ok {
-		return lk.RpDecryptResponse{}, errors.New("bad token")
+		return api.RpDecryptResponse{}, errors.New("bad token")
 	}
-	return lk.RpDecryptResponse{SignedAssertion: "sa_" + r.EncryptedToken}, nil
+	return api.RpDecryptResponse{SignedAssertion: "sa_" + r.EncryptedToken}, nil
 }
 
-func (d *Domain) assertion(signed string) (lk.IdentityAssertion, bool) {
+func (d *Domain) assertion(signed string) (api.IdentityAssertion, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	a, ok := d.tokens[signed[3:]]
+	a, ok := d.tokens[strings.TrimPrefix(signed, "sa_")]
 	return a, ok
 }
 
-func (d *Domain) VerifyAssertion(_ context.Context, r lk.RpVerifyRequest) (lk.RpVerifyResponse, error) {
+func (d *Domain) VerifyAssertion(r api.RpVerifyRequest) (api.RpVerifyResponse, error) {
 	a, ok := d.assertion(r.SignedAssertion)
 	if !ok || a.Domain != r.ExpectedDomain {
-		return lk.RpVerifyResponse{Assertion: a}, nil
+		return api.RpVerifyResponse{Assertion: a}, nil
 	}
 	if d.Tamper != nil {
 		d.Tamper(&a)
 	}
-	return lk.RpVerifyResponse{Assertion: a, Verified: !d.Unverified}, nil
+	return api.RpVerifyResponse{Assertion: a, Verified: !d.Unverified}, nil
 }
 
-// SignClaim returns a claim signed by the domain key.
-func (d *Domain) SignClaim(userID, claimType, value string) lk.Claim {
-	// LinkKeys signs whole seconds.
-	now := time.Now().UTC().Truncate(time.Second)
-	c := lk.Claim{ClaimId: "clm_" + userID, UserId: userID, ClaimType: claimType, ClaimValue: []byte(value), AttestedAt: now, CreatedAt: now}
-	payload, err := lk.ClaimPayload(c, d.Name, d.Name)
-	if err != nil {
-		panic(err)
-	}
-	c.Signatures = []lk.ClaimSignature{{Domain: d.Name, SignedByKeyId: d.keyID, Signature: ed25519.Sign(d.key, payload)}}
-	return c
-}
-
-func (d *Domain) UserinfoFetch(_ context.Context, r lk.RpUserInfoRequest) (lk.UserInfo, error) {
+// UserinfoFetch gives the user and the handle claim. The RP server
+// verifies the claims for the RP; linkchain uses the handle only as a
+// display name, so the fake claim has no signature.
+func (d *Domain) UserinfoFetch(r api.RpUserInfoRequest) (api.UserInfo, error) {
 	a, ok := d.assertion(r.Token)
 	if !ok {
-		return lk.UserInfo{}, errors.New("bad token")
+		return api.UserInfo{}, errors.New("bad token")
 	}
 	d.mu.Lock()
 	h := d.handles[a.UserId]
 	d.mu.Unlock()
-	info := lk.UserInfo{UserId: a.UserId, Domain: a.Domain, DisplayName: h, Claims: []lk.Claim{}}
+	info := api.UserInfo{UserId: a.UserId, Domain: a.Domain, DisplayName: h, Claims: []api.Claim{}}
 	if h != "" {
-		info.Claims = append(info.Claims, d.SignClaim(a.UserId, lk.HandleClaim, h))
+		now := time.Now().UTC().Truncate(time.Second)
+		info.Claims = append(info.Claims, api.Claim{ClaimId: "clm_" + a.UserId, UserId: a.UserId, ClaimType: lk.HandleClaim,
+			ClaimValue: []byte(h), Signatures: []api.ClaimSignature{}, AttestedAt: now, CreatedAt: now})
 	}
 	return info, nil
-}
-
-func (d *Domain) ResolveDomainKeys(_ context.Context, r lk.RpResolveDomainKeysRequest) (lk.RpResolveDomainKeysResponse, error) {
-	now := time.Now().UTC()
-	pub := d.key.Public().(ed25519.PublicKey)
-	return lk.RpResolveDomainKeysResponse{
-		Domain: r.Domain,
-		Keys: []lk.DomainPublicKey{{KeyId: d.keyID, PublicKey: pub, Fingerprint: lk.Fingerprint(pub), Algorithm: lk.KeyAlgorithmEd25519, KeyUsage: lk.KeyUsageSign,
-			CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(24 * time.Hour)}},
-		Revocations: []lk.RevocationCertificate{}, FetchedAt: now, RevocationsCheckedAt: now, CacheStatus: lk.RpCacheStatusFresh,
-	}, nil
 }

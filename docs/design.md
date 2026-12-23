@@ -472,7 +472,9 @@ linkchain keeps the Magi flow as it is. The binding rules stay:
   hashes of `login_id`, the start token, `lk_state`, and the cookie.
 - The start sends the browser to the LinkKeys authorize entry
   (`<browser base>/auth/authorize`) with the signed request
-  (`signed_request`) and the user of the identity (`username`). A request
+  (`signed_request`) and the user of the identity (`username`), and no
+  other field: the form of the SDK (`AuthorizeForm`). The signed request
+  has the callback URL and the nonce. A request
   that fits in a URL of 2,000 bytes is a 303 redirect. A longer request
   (an ML-DSA signed request is several kilobytes) is a page with a form
   that posts the request (`POST /auth/authorize`,

@@ -1,7 +1,10 @@
-// Package linkkeys is a LinkKeys regular relying-party client for browser
-// login. It ports the begin and complete steps of the LinkKeys TypeScript SDK
-// (sdks/regular-rp/typescript/src/client.ts) to Go. The application stores
-// the pending state; this package has no state.
+// Package linkkeys is the thin adapter of linkchain over the LinkKeys Go
+// regular-RP SDK (github.com/catalystcommunity/linkkeys/sdks/regular-rp/go)
+// for browser login. The SDK gives the channel-bound transport, the typed
+// Rp client, the authorize form, and the callback token. This package adds
+// the types of linkchain: the identity input, the begin and complete steps
+// with the checks of the assertion, and the runtime file. The application
+// stores the pending state; this package has no state.
 package linkkeys
 
 import (
@@ -16,6 +19,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	regularrp "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go"
+	api "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go/generated"
 )
 
 // HandleClaim is an optional claim with a name for the user. linkchain uses it
@@ -44,8 +50,8 @@ type Resolver interface {
 
 // Client begins and completes logins through one RP server.
 type Client struct {
-	RP        Rp     // usually NewRpClient(&PinnedTransport{...})
-	RPDomain  string // the RP server's domain; the assertion audience
+	RP        *api.RpClient // usually Runtime.Client: the SDK client over the channel-bound transport
+	RPDomain  string        // the RP server's domain; the assertion audience
 	DNS       Resolver
 	Now       func() time.Time
 	ClockSkew time.Duration
@@ -186,7 +192,9 @@ const MaxRedirectURL = 2000
 
 // Authorize is the browser step to the IDP authorize entry: a form POST
 // (application/x-www-form-urlencoded) of Form to Action, or the same
-// request as a GET of URL when it is short enough (Redirect).
+// request as a GET of URL when it is short enough (Redirect). It is the
+// form of regularrp.AuthorizeForm: the fields signed_request and, when
+// there is one, username.
 type Authorize struct {
 	Action string // <browser base>/auth/authorize
 	Form   url.Values
@@ -210,27 +218,21 @@ func (c *Client) Begin(ctx context.Context, id Identity, callbackURL string) (Au
 	}
 	p.CallbackURL = cb
 	p.APIBase = c.BrowserBase(ctx, id.Domain)
-	signed, err := c.RP.SignRequest(ctx, RpSignRequest{
+	signed, err := c.RP.SignRequest(ctx, api.RpSignRequest{
 		CallbackUrl:     cb,
 		Nonce:           p.Nonce,
-		RequestedClaims: &ClaimRequest{Required: []RequestedClaim{}, Optional: []RequestedClaim{{ClaimType: HandleClaim, Datatype: ClaimValueTypeText}}},
+		RequestedClaims: &api.ClaimRequest{Required: []api.RequestedClaim{}, Optional: []api.RequestedClaim{{ClaimType: HandleClaim, Datatype: api.ClaimValueTypeText}}},
 	})
 	if err != nil {
 		return Authorize{}, p, fmt.Errorf("linkkeys sign-request: %w", err)
 	}
-	u, err := url.Parse(p.APIBase + "/auth/authorize")
+	// The signed request has the callback URL and the nonce, so the form
+	// has only signed_request and the username hint.
+	f, err := regularrp.AuthorizeForm(p.APIBase, signed.SignedRequest, id.Username)
 	if err != nil {
 		return Authorize{}, p, err
 	}
-	q := url.Values{}
-	q.Set("callback_url", cb)
-	q.Set("nonce", p.Nonce)
-	if id.Username != "" {
-		q.Set("username", id.Username)
-	}
-	q.Set("relying_party", c.RPDomain)
-	q.Set("signed_request", signed.SignedRequest)
-	return Authorize{Action: u.String(), Form: q}, p, nil
+	return Authorize{Action: f.Action, Form: f.Fields}, p, nil
 }
 
 func (c *Client) callbackFor(raw, state string) (string, error) {
@@ -266,11 +268,11 @@ func (c *Client) Complete(ctx context.Context, p Pending, encryptedToken string)
 	if encryptedToken == "" || len(encryptedToken) > 2<<20 {
 		return Verified{}, fail("assertion-unverified", "no encrypted token")
 	}
-	dec, err := c.RP.DecryptToken(ctx, RpDecryptRequest{EncryptedToken: encryptedToken})
+	dec, err := c.RP.DecryptToken(ctx, api.RpDecryptRequest{EncryptedToken: encryptedToken})
 	if err != nil {
 		return Verified{}, fmt.Errorf("linkkeys decrypt-token: %w", err)
 	}
-	vr, err := c.RP.VerifyAssertion(ctx, RpVerifyRequest{SignedAssertion: dec.SignedAssertion, ExpectedDomain: p.Domain})
+	vr, err := c.RP.VerifyAssertion(ctx, api.RpVerifyRequest{SignedAssertion: dec.SignedAssertion, ExpectedDomain: p.Domain})
 	if err != nil {
 		return Verified{}, fmt.Errorf("linkkeys verify-assertion: %w", err)
 	}
@@ -296,7 +298,7 @@ func (c *Client) Complete(ctx context.Context, p Pending, encryptedToken string)
 	if iat.IsZero() || exp.IsZero() || iat.After(now.Add(skew)) || exp.Before(now) || exp.Before(iat) {
 		return Verified{}, fail("invalid-assertion-time", "")
 	}
-	info, err := c.RP.UserinfoFetch(ctx, RpUserInfoRequest{Token: dec.SignedAssertion, ApiBase: p.APIBase, Domain: p.Domain})
+	info, err := c.RP.UserinfoFetch(ctx, api.RpUserInfoRequest{Token: dec.SignedAssertion, ApiBase: p.APIBase, Domain: p.Domain})
 	if err != nil {
 		return Verified{}, fmt.Errorf("linkkeys userinfo-fetch: %w", err)
 	}
@@ -335,7 +337,7 @@ func randomToken() string {
 // An operator reads from it what to change (for example: the API key is of
 // an account that is not an application account).
 func Why(err error) string {
-	var app *RPCApplicationError[RpError]
+	var app *api.RPCApplicationError[api.RpError]
 	if errors.As(err, &app) {
 		code, _ := app.Value.Code.MarshalText()
 		return fmt.Sprintf("LinkKeys refused the request (%s): %s", code, app.Value.Message)
