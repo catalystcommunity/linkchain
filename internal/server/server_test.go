@@ -24,17 +24,17 @@ import (
 
 	api "github.com/catalystcommunity/linkchain/api"
 	"github.com/catalystcommunity/linkchain/internal/fakelk"
-	lk "github.com/catalystcommunity/linkchain/internal/linkkeys"
 	"github.com/catalystcommunity/linkchain/internal/rpc"
 	"github.com/catalystcommunity/linkchain/internal/server"
 	"github.com/catalystcommunity/linkchain/internal/store"
 	"github.com/catalystcommunity/linkchain/internal/testenv"
 	"github.com/catalystcommunity/linkchain/internal/token"
+	lkapi "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go/generated"
 )
 
 // The tests run the sign-in through the real HTTP transport (rpc.Client
-// and the generated client), with a real pinned TLS connection to a fake
-// LinkKeys RP (fakelk), and a disposable database. They are the sign-in
+// and the generated client), with the channel-bound transport of the
+// LinkKeys SDK to a fake LinkKeys RP (fakelk), and a disposable database. They are the sign-in
 // tests of Magi's identity primitive, and the tests of the linkchain rules.
 
 const (
@@ -104,7 +104,6 @@ func setupWith(t *testing.T, o options) env {
 	}
 	keys := testenv.NewKeys(t)
 	d := fakelk.New(t, "example.local")
-	rt := d.Runtime()
 	if o.idle == 0 {
 		o.idle = 24 * time.Hour
 	}
@@ -119,7 +118,7 @@ func setupWith(t *testing.T, o options) env {
 	}
 	svc, err := server.New(server.Config{
 		DB: db, PublicURL: public,
-		LinkKeys:    &lk.Client{RP: lk.NewRpClient(rt.Transport()), RPDomain: rt.RPDomain, DNS: d},
+		LinkKeys:    d.Client(t),
 		Keys:        append([]*token.Key{keys.Signing}, o.keys...),
 		SigningKIDs: kids,
 		SessionIdle: o.idle, SessionMax: o.max, TrustedProxies: o.trusted,
@@ -757,7 +756,7 @@ var (
 
 // A signed request too large for a URL (an ML-DSA signed request is
 // several kilobytes) goes to the IDP as a form POST: the start answers
-// with a page whose form posts signed_request and the other fields to the
+// with a page whose form posts signed_request and username to the
 // authorize entry, and a script with the nonce of the CSP submits it.
 func TestStartAutoPost(t *testing.T) {
 	e := setup(t)
@@ -780,7 +779,9 @@ func TestStartAutoPost(t *testing.T) {
 	for _, f := range hiddenRE.FindAllStringSubmatch(page, -1) {
 		form.Add(html.UnescapeString(f[1]), html.UnescapeString(f[2]))
 	}
-	if len(form.Get("signed_request")) != 4500 || form.Get("username") != "alice" || form.Get("nonce") == "" {
+	// The authorize form of the SDK (POST /auth/authorize): signed_request
+	// and username only; the signed request has the callback and the nonce.
+	if len(form.Get("signed_request")) != 4500 || form.Get("username") != "alice" || len(form) != 2 {
 		t.Fatalf("form %v", form)
 	}
 	if c := resp.Header.Get("Set-Cookie"); !strings.HasPrefix(c, "linkchain_login_") || !strings.Contains(c, "; SameSite=None") {
@@ -836,11 +837,11 @@ func TestCallbackUsesStoredDomainAndNonce(t *testing.T) {
 			return e.d.AuthorizeFor(idp, other, bobID, "Bob")
 		}, "assertion-unverified"},
 		"domain changed after verification": {func(_ *browser, idp string) (fakelk.Callback, error) {
-			e.d.Tamper = func(a *lk.IdentityAssertion) { a.Domain = other }
+			e.d.Tamper = func(a *lkapi.IdentityAssertion) { a.Domain = other }
 			return e.d.Authorize(idp, aliceID, "Alice")
 		}, "domain-mismatch"},
 		"nonce": {func(_ *browser, idp string) (fakelk.Callback, error) {
-			e.d.Tamper = func(a *lk.IdentityAssertion) { a.Nonce = "another-nonce" }
+			e.d.Tamper = func(a *lkapi.IdentityAssertion) { a.Nonce = "another-nonce" }
 			return e.d.Authorize(idp, aliceID, "Alice")
 		}, "nonce-mismatch"},
 	} {

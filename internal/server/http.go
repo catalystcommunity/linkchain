@@ -18,6 +18,7 @@ import (
 	"github.com/catalystcommunity/linkchain/internal/rpc"
 	"github.com/catalystcommunity/linkchain/internal/store"
 	"github.com/catalystcommunity/linkchain/internal/token"
+	regularrp "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go"
 )
 
 // Handler gives the routes of linkchain: the TokenService and the
@@ -238,14 +239,17 @@ func setRememberCookie(w http.ResponseWriter, name, value string) {
 }
 
 // setBindingCookie sets the binding cookie name of a started login to
-// value for age seconds; an empty value deletes it. It is SameSite=None;
-// Secure: the IDP posts the callback cross-site, and the callback needs it.
+// value for age seconds; an empty value deletes it. It is the pending-login
+// cookie of the SDK (regularrp.PendingLoginCookie: SameSite=None; Secure;
+// HttpOnly), because the IDP posts the callback cross-site and the callback
+// needs it, with the path of the callback only.
 func setBindingCookie(w http.ResponseWriter, name, value string, age int) {
 	if value == "" {
 		age = -1
 	}
-	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/login/callback", MaxAge: age,
-		HttpOnly: true, Secure: true, SameSite: http.SameSiteNoneMode})
+	c := regularrp.PendingLoginCookie(name, value, time.Duration(age)*time.Second)
+	c.Path = "/login/callback"
+	http.SetCookie(w, c)
 }
 
 // rememberedIdentity gives the identity of identityCookie when it is valid
@@ -422,15 +426,15 @@ func (s *Service) toLinkKeys(w http.ResponseWriter, r *http.Request, l store.Log
 
 // callback serves POST /login/callback: the IDP page posts the field
 // encrypted_token (application/x-www-form-urlencoded) to the signed
-// callback URL, which has lk_state. The token comes only from the body,
-// never from the query. The post is cross-site, so the cookies that the
-// callback reads are SameSite=None (setBindingCookie, setRememberCookie).
+// callback URL, which has lk_state. The token comes only from the body
+// (regularrp.CallbackEncryptedToken of a POST reads only the form body),
+// never from the query: the route takes no GET. The post is cross-site,
+// so the cookies that the callback reads are SameSite=None
+// (setBindingCookie, setRememberCookie).
 func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("lk_state")
-	enc := ""
-	if err := r.ParseForm(); err == nil {
-		enc = r.PostForm.Get("encrypted_token")
-	}
+	// A post with no token fails in Complete, after the login is taken.
+	enc, _ := regularrp.CallbackEncryptedToken(r)
 	if state == "" || len(state) > 256 {
 		render(w, http.StatusBadRequest, problem(stepLinkKeys, "", "This sign-in callback is not complete",
 			"The address that brought you here has no sign-in state.", startAgain("")))

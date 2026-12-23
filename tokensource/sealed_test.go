@@ -21,7 +21,6 @@ import (
 
 	api "github.com/catalystcommunity/linkchain/api"
 	"github.com/catalystcommunity/linkchain/internal/fakelk"
-	lk "github.com/catalystcommunity/linkchain/internal/linkkeys"
 	"github.com/catalystcommunity/linkchain/internal/rpc"
 	"github.com/catalystcommunity/linkchain/internal/server"
 	"github.com/catalystcommunity/linkchain/internal/store"
@@ -64,9 +63,8 @@ func startSignInServer(t *testing.T) signInServer {
 	}
 	keys := testenv.NewKeys(t)
 	d := fakelk.New(t, "example.local")
-	rt := d.Runtime()
 	svc, err := server.New(server.Config{DB: db, PublicURL: public,
-		LinkKeys: &lk.Client{RP: lk.NewRpClient(rt.Transport()), RPDomain: rt.RPDomain, DNS: d},
+		LinkKeys: d.Client(t),
 		Keys:     []*token.Key{keys.Signing}, SigningKIDs: map[string]string{token.MLDSA44: keys.Signing.KID()},
 		SessionIdle: day, SessionMax: 30 * day, PollInterval: 20 * time.Millisecond,
 		Log: slog.New(slog.NewJSONHandler(io.Discard, nil))})

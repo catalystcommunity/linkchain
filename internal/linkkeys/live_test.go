@@ -7,7 +7,8 @@ import (
 	"testing"
 )
 
-// TestLiveRP calls a real RP server. It needs LINKCHAIN_TEST_LINKKEYS=1 and
+// TestLiveRP calls a real RP server through the channel-bound transport of
+// the SDK. It needs LINKCHAIN_TEST_LINKKEYS=1 and
 // LINKCHAIN_LINKKEYS_RUNTIME. It does not sign in.
 func TestLiveRP(t *testing.T) {
 	if os.Getenv("LINKCHAIN_TEST_LINKKEYS") != "1" {
@@ -17,18 +18,16 @@ func TestLiveRP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Client{RP: NewRpClient(rt.Transport()), RPDomain: rt.RPDomain}
-	ctx := context.Background()
-	a, p, err := c.Begin(ctx, Identity{Username: "myuser", Domain: rt.RPDomain}, "https://linkchain."+rt.RPDomain+"/login/callback")
+	c, err := rt.Client()
 	if err != nil {
 		t.Fatal(err)
+	}
+	a, p, err := c.Begin(context.Background(), Identity{Username: "myuser", Domain: rt.RPDomain}, "https://linkchain."+rt.RPDomain+"/login/callback")
+	if err != nil {
+		t.Fatal(Why(err))
 	}
 	if !strings.HasSuffix(a.Action, "/auth/authorize") || a.Form.Get("signed_request") == "" || p.State == "" {
 		t.Fatalf("authorize = %+v", a)
 	}
-	keys, err := c.DomainKeys(ctx, rt.RPDomain)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("browser base %s; %d pinned domain keys", p.APIBase, len(keys))
+	t.Logf("browser base %s; signed request of %d bytes", p.APIBase, len(a.Form.Get("signed_request")))
 }

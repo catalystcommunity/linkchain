@@ -311,7 +311,10 @@ func runOn(ctx context.Context, l net.Listener, cfg config, log *slog.Logger) er
 	}
 	sc := cfg.signin
 	sc.DB = db
-	sc.LinkKeys = &linkkeys.Client{RP: linkkeys.NewRpClient(cfg.runtime.Transport()), RPDomain: cfg.runtime.RPDomain}
+	if sc.LinkKeys, err = cfg.runtime.Client(); err != nil {
+		l.Close()
+		return err
+	}
 	sc.Log = log
 	svc, err := server.New(sc)
 	if err != nil {
