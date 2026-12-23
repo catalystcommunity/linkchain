@@ -9,7 +9,7 @@ require (
 
 require (
 	github.com/catalystcommunity/csilgen/transports/go v0.0.0-20260926220402-baec1dad191c // indirect
-	github.com/catalystcommunity/linkkeys/sdks/regular-rp/go v0.0.0-20261222011202-bd13c3ae7c0f // indirect
+	github.com/catalystcommunity/linkkeys/sdks/regular-rp/go v0.0.0-20261223043149-4db0c9bfb941 // indirect
 	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
