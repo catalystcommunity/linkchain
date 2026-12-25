@@ -57,12 +57,6 @@ func TestNewChecksConfig(t *testing.T) {
 		"public key only": {func(c *server.Config) { c.Keys = []*token.Key{ml.Public(), ed} }, "the key has no private part"},
 		"no session idle": {func(c *server.Config) { c.SessionIdle = 0 }, "at least 1 second"},
 		"no database":     {func(c *server.Config) { c.DB = nil }, "a database and a LinkKeys client are required"},
-		"legacy keys with no end": {func(c *server.Config) {
-			c.LegacyKeys = []server.LegacyKey{{Issuer: "magi", KID: "k1", PublicKey: make([]byte, 32)}}
-		}, "legacy keys need the end of the legacy renewal (LINKCHAIN_LEGACY_UNTIL)"},
-		"legacy key with no issuer": {func(c *server.Config) {
-			c.LegacyKeys, c.LegacyUntil = []server.LegacyKey{{KID: "k1", PublicKey: make([]byte, 32)}}, time.Now()
-		}, `legacy key "k1" needs an issuer, a kid, and an Ed25519 public key`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := good()

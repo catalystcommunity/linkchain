@@ -2,6 +2,8 @@ package server_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -370,6 +372,53 @@ func TestExchangeErrors(t *testing.T) {
 	}
 }
 
+// A magi1. token of Magi, signed as Magi signed it, of a runner that
+// import-magi made and that has a role in app, is an invalid credential: the
+// renewal and the exchange for app give the same answer as for a token that
+// differs only in its first part, 401 credential_invalid with no word of
+// magi1., and no token. It is also no bearer token.
+func TestMagi1TokenIsInvalid(t *testing.T) {
+	e := exchangeSetup(t)
+	ctx := context.Background()
+	if _, err := e.db.ImportMagi(ctx, store.MagiImport{Machines: []store.Subject{
+		{Subject: "runner:r1", Class: store.ClassMachine, Renews: true, CreatedMs: 1, CreatedBy: store.ImportedFromMagi}}}); err != nil {
+		t.Fatal(err)
+	}
+	e.grant("runner:r1", "app.user")
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := e.nowMs() / 1000
+	claims, err := json.Marshal(map[string]any{"sub": "runner:r1", "kind": "machine", "scopes": []string{"x:read"},
+		"iss": "magi", "kid": "magi-2026", "iat": now - 3600, "exp": now + 86400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := "magi1." + base64.RawURLEncoding.EncodeToString(claims)
+	magi1 := signed + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(signed)))
+	other := "other1" + strings.TrimPrefix(magi1, "magi1")
+	for _, aud := range []string{server.Audience, client} {
+		_, err := e.exchange(magi1, aud)
+		e.wantRefused(t, "magi1. token for "+aud, err, 401, "credential_invalid", "token: wrong audience", "")
+		_, otherErr := e.exchange(other, aud)
+		var got, want *rpc.Error
+		if !errors.As(err, &got) || !errors.As(otherErr, &want) || got.Code != want.Code || got.Message != want.Message {
+			t.Fatalf("%s: magi1. token: %v; other invalid token: %v; want the same answer", aud, err, otherErr)
+		}
+		if strings.Contains(got.Message, "magi1") {
+			t.Fatalf("%s: the answer names magi1.: %v", aud, err)
+		}
+	}
+	_, err = e.client(magi1).WhoAmI(ctx, api.WhoAmIRequest{})
+	wantErr(t, "who-am-i with a magi1. token", err, 401, "")
+	for _, gone := range []string{"legacy renewal", `"msg":"credential renewed","sub":"runner:r1"`, `"msg":"token issued","sub":"runner:r1"`} {
+		if strings.Contains(e.logs.String(), gone) {
+			t.Fatalf("the log has %q: %s", gone, e.logs.String())
+		}
+	}
+}
+
 // One row for each rule of section 5.3.
 func TestExchangeRules(t *testing.T) {
 	e := exchangeSetupWith(t, options{idle: 30 * time.Minute})
@@ -380,12 +429,10 @@ func TestExchangeRules(t *testing.T) {
 		name string
 		run  func(t *testing.T)
 	}{
-		{"1: only a credential exchanges, not a token of another audience or a magi1. token", func(t *testing.T) {
+		{"1: only a credential exchanges, not a token of another audience", func(t *testing.T) {
 			tok := e.mustExchange(e.mustMint("runner:r1", time.Hour).Credential, client).Token
 			_, err := e.exchange(tok, client)
 			e.wantRefused(t, "audience token", err, 400, "credential_type_unsupported", `the subject_token is a token of the audience "app"`, "")
-			_, err = e.exchange("magi1.eyJzdWIiOiJydW5uZXI6cjEifQ.c2ln", client)
-			e.wantRefused(t, "magi1. token", err, 400, "credential_type_unsupported", "a magi1. token does not exchange", "")
 		}},
 		{"2: the subject is not stopped, the session is active, and the subject has a record", func(t *testing.T) {
 			cred := e.mustMint("runner:r2", time.Hour).Credential

@@ -14,7 +14,7 @@ import (
 // The variables of docs/design.md section 13.
 var section13 = []string{"LINKCHAIN_LISTEN", "LINKCHAIN_PUBLIC_URL", "LINKCHAIN_DATABASE_URL", "LINKCHAIN_KEYS_DIR",
 	"LINKCHAIN_SIGNING_KIDS", "LINKCHAIN_LINKKEYS_RUNTIME", "LINKCHAIN_SESSION_IDLE", "LINKCHAIN_SESSION_MAX",
-	"LINKCHAIN_TRUSTED_PROXIES", "LINKCHAIN_LEGACY_KEYS", "LINKCHAIN_LEGACY_UNTIL", "LINKCHAIN_BOOTSTRAP_DOMAINS"}
+	"LINKCHAIN_TRUSTED_PROXIES", "LINKCHAIN_BOOTSTRAP_DOMAINS"}
 
 func readRepoFile(t *testing.T, name string) string {
 	t.Helper()
@@ -56,7 +56,8 @@ func deploymentEnv(t *testing.T, y string) (names []string, env map[string]strin
 // The Deployment sets the variables of section 13, with values that the
 // configuration takes: secrets as files under the mounted secret
 // directories, and no password in the environment. It has the probes, the
-// strategy, and the security settings of the task.
+// strategy, and the security settings of the task, and nothing of the
+// legacy renewal of magi1. tokens.
 func TestDeployment(t *testing.T) {
 	y := readRepoFile(t, "deploy/deployment.yaml")
 	names, env := deploymentEnv(t, y)
@@ -85,9 +86,6 @@ func TestDeployment(t *testing.T) {
 	if _, err := parseDomains(env["LINKCHAIN_BOOTSTRAP_DOMAINS"]); err != nil {
 		t.Errorf("LINKCHAIN_BOOTSTRAP_DOMAINS: %v", err)
 	}
-	if _, _, err := loadLegacy(env["LINKCHAIN_LEGACY_KEYS"], env["LINKCHAIN_LEGACY_UNTIL"]); err != nil {
-		t.Errorf("LINKCHAIN_LEGACY_KEYS and LINKCHAIN_LEGACY_UNTIL: %v", err)
-	}
 	var mounts []string
 	for _, l := range strings.Split(y, "\n") {
 		if p, ok := strings.CutPrefix(strings.TrimSpace(l), "mountPath: "); ok {
@@ -107,6 +105,13 @@ func TestDeployment(t *testing.T) {
 		"secretName: linkchain-keys", "secretName: linkchain-database", "secretName: linkchain-linkkeys"} {
 		if !strings.Contains(y, want) {
 			t.Errorf("deploy/deployment.yaml has no %q", want)
+		}
+	}
+	// The legacy renewal of magi1. tokens is gone: no variable, volume, or
+	// key file of it.
+	for _, gone := range []string{"LINKCHAIN_LEGACY", "linkchain-legacy-keys", "/etc/linkchain/legacy", "magi-keys.json", "magi1"} {
+		if strings.Contains(y, gone) {
+			t.Errorf("deploy/deployment.yaml still has %q", gone)
 		}
 	}
 	s := readRepoFile(t, "deploy/service.yaml")

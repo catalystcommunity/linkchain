@@ -68,15 +68,6 @@ spec:
             # 10.0.0.0/8. Empty: none.
             - name: LINKCHAIN_TRUSTED_PROXIES
               value: ""
-            # Slice 2 only (section 12.3, step 5): the path of Magi's public
-            # key file (deploy/README.md, the cutover from Magi). With it, a
-            # renewal also takes a magi1. token of an imported machine,
-            # until LINKCHAIN_LEGACY_UNTIL (RFC 3339, required with it).
-            # Empty: off.
-            - name: LINKCHAIN_LEGACY_KEYS
-              value: ""
-            - name: LINKCHAIN_LEGACY_UNTIL
-              value: ""
             # Comma-separated LinkKeys domains, for example example.local.
             # At start, they go into allowed_domains of the audience
             # linkchain only while it has no domain (deploy/README.md, the
@@ -126,9 +117,6 @@ spec:
             - name: linkkeys
               mountPath: /var/run/secrets/linkchain/linkkeys
               readOnly: true
-            - name: legacy
-              mountPath: /etc/linkchain/legacy
-              readOnly: true
       volumes:
         # The signing key files (LINKCHAIN_KEYS_DIR): one key in each file.
         - name: keys
@@ -148,10 +136,3 @@ spec:
           secret:
             secretName: linkchain-linkkeys
             defaultMode: 0440
-        # magi-keys.json: Magi's public key file (LINKCHAIN_LEGACY_KEYS), slice
-        # 2 only. A public key, so a ConfigMap; optional: the pod starts
-        # without it.
-        - name: legacy
-          configMap:
-            name: linkchain-legacy-keys
-            optional: true

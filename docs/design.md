@@ -265,7 +265,8 @@ contract.
 ### 5.3 Rules of exchange
 
 1. The `subject_token` must have `aud` `linkchain`. Exchange refuses a
-   token for any other audience, and it refuses a `magi1.` token.
+   token for any other audience. A `magi1.` token of Magi is an invalid
+   credential, as any other token that does not verify.
 2. The subject must not be stopped. The session of a person must be
    active.
 3. The audience must exist. The subject must be permitted in it: a person
@@ -800,7 +801,7 @@ audience itself, or a service with `linkchain:check` for that audience.
 1. linkchain runs in dev (slice 1). It has the audience `magi` and the
    role map.
 2. Magi modules move to Go 1.27. The verifiers of section 12.2 accept
-   linkchain tokens and `magi1.` tokens.
+   linkchain tokens.
 3. Run `linkchain import-magi --from-url-file <file with the Magi
    database URL>`. It copies `identity_roles`, `identity_machines` (with
    stop times), and makes a subject record for each service and machine.
@@ -812,15 +813,17 @@ audience itself, or a service with `linkchain:check` for that audience.
    - Mint a new credential for each `service:` subject.
    - People sign in again.
    - From now on, nothing issues `magi1.` tokens.
-   - For 31 days, linkchain renews a `magi1.` machine token and gives a
-     linkchain credential. It checks the old token with the Magi public
-     key in `LINKCHAIN_LEGACY_KEYS`. It never exchanges a `magi1.` token.
-   - Magi refuses a `magi1.` token with `iat` after the cutover time.
-6. After 31 days: remove `magi1.` from all verifiers. Remove
-   `LINKCHAIN_LEGACY_KEYS`. Remove the sign-in, token, role, and machine
-   parts of the identity primitive from Magi, and its route `/login/`
-   (except the grant callback). The act-as grant operations stay in Magi
-   (decision D2).
+   - Mint a new credential for each `runner:` and `inference:` machine.
+6. Remove the sign-in, token, role, and machine parts of the identity
+   primitive from Magi, and its route `/login/` (except the grant
+   callback). The act-as grant operations stay in Magi (decision D2).
+
+linkchain does not accept `magi1.` tokens. Magi removed them on
+2026-12-25. linkchain does not renew a `magi1.` token. A `magi1.` token
+is an invalid credential: exchange and renewal refuse it with
+`credential_invalid`, as any other invalid token. tokensource refuses a
+credential file with a `magi1.` token. Its error tells the operator to
+write a linkchain credential to the file.
 
 Check of each step: `tools/check.sh` passes in Magi and in linkchain, one
 live sign-in works, and the log of linkchain shows one machine renewal.
@@ -855,8 +858,6 @@ The AAD stays `<owner>\n<system>`.
 | `LINKCHAIN_SESSION_IDLE` | `24h` | idle end of a session |
 | `LINKCHAIN_SESSION_MAX` | `720h` | longest session |
 | `LINKCHAIN_TRUSTED_PROXIES` | empty | proxies whose `X-Forwarded-For` counts |
-| `LINKCHAIN_LEGACY_KEYS` | empty | slice 2 only (section 12.3): the path of Magi's public key file |
-| `LINKCHAIN_LEGACY_UNTIL` | empty | slice 2 only: the end of the legacy renewal (RFC 3339), required with `LINKCHAIN_LEGACY_KEYS` |
 | `LINKCHAIN_BOOTSTRAP_DOMAINS` | empty | comma-separated domains for `allowed_domains` of the audience `linkchain`, set at start only while it is empty |
 
 ### The LinkKeys runtime file

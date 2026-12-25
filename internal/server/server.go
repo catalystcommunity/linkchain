@@ -51,7 +51,6 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ed25519"
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/subtle"
@@ -118,12 +117,6 @@ type Config struct {
 	// PollInterval is the store check interval of a long poll. Zero means
 	// 250 ms.
 	PollInterval time.Duration
-	// LegacyKeys are the keys of LINKCHAIN_LEGACY_KEYS: with them, a renewal
-	// also takes a magi1. token of an imported machine (section 12.3, step
-	// 5), until LegacyUntil (LINKCHAIN_LEGACY_UNTIL), which they need. No
-	// keys: linkchain renews no magi1. token.
-	LegacyKeys  []LegacyKey
-	LegacyUntil time.Time
 }
 
 // Service implements api.TokenService and the browser sign-in routes.
@@ -150,14 +143,6 @@ func New(cfg Config) (*Service, error) {
 	cfg.PublicURL = u.Scheme + "://" + u.Host
 	if cfg.SessionIdle < time.Second || cfg.SessionMax < time.Second {
 		return nil, errors.New("server: the session idle and max times must be at least 1 second")
-	}
-	if len(cfg.LegacyKeys) > 0 && cfg.LegacyUntil.IsZero() {
-		return nil, errors.New("server: legacy keys need the end of the legacy renewal (LINKCHAIN_LEGACY_UNTIL)")
-	}
-	for _, k := range cfg.LegacyKeys {
-		if k.Issuer == "" || k.KID == "" || len(k.PublicKey) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("server: legacy key %q needs an issuer, a kid, and an Ed25519 public key", k.KID)
-		}
 	}
 	s := &Service{cfg: cfg}
 	// Each EdDSA key signs for exactly one audience (section 4.3): its key

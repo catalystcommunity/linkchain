@@ -158,8 +158,7 @@ The order is that of design section 12.3; the README of the repository
 explains each step. These are the commands in the cluster.
 
 1. linkchain runs with the audience `magi` and its role map.
-2. The verifiers of Magi accept linkchain tokens and `magi1.` tokens (a
-   change in Magi).
+2. The verifiers of Magi accept linkchain tokens (a change in Magi).
 3. Import the roles and machines of Magi. Add the URL of Magi's database
    `identity` to the Secret `linkchain-database` as `magi-url` (use a
    database user that can only read; the file can have the password), so
@@ -186,43 +185,19 @@ explains each step. These are the commands in the cluster.
    (`set-subject-roles`), and map it in the audience `magi` to the scopes
    of the old token (`set-role-scopes`).
 5. Cutover day: `mint` a new credential for each `service:` subject;
-   people sign in again; Magi stops issuing `magi1.` tokens. Then turn on
-   the legacy renewal of `magi1.` machine tokens for 31 days. Put Magi's
-   public key file in the ConfigMap `linkchain-legacy-keys` (the
-   Deployment mounts it at `/etc/linkchain/legacy`; it is a public key,
-   not a secret):
+   people sign in again; Magi stops issuing `magi1.` tokens. `mint` a new
+   credential for each `runner:` or `inference:` machine, and write it to
+   the credential file of the machine.
+6. Remove the identity parts of Magi.
 
-   ```json
-   {"issuer": "magi", "kid": "REPLACE-WITH-THE-KID", "public_key": "REPLACE-WITH-THE-BASE64-OF-32-ED25519-BYTES"}
-   ```
+linkchain does not accept `magi1.` tokens, and it has no renewal of them.
+The Deployment has no legacy variables and no legacy key file. A `magi1.`
+token is an invalid credential (401 `credential_invalid`). If the ConfigMap
+`linkchain-legacy-keys` is in the cluster, delete it:
 
-   ```sh
-   kubectl -n linkchain create configmap linkchain-legacy-keys \
-     --from-file=magi-keys.json=./magi-keys.json
-   ```
-
-   In `deployment.yaml`, set `LINKCHAIN_LEGACY_KEYS` to
-   `/etc/linkchain/legacy/magi-keys.json` and `LINKCHAIN_LEGACY_UNTIL` to
-   the cutover time plus 31 days, for example `2027-01-15T12:00:00Z`
-   (RFC 3339; linkchain does not start with the keys and no end). Apply
-   it:
-
-   ```sh
-   kubectl apply -f deploy/deployment.yaml
-   kubectl -n linkchain rollout status deployment/linkchain
-   kubectl -n linkchain logs deploy/linkchain | grep '"msg":"legacy renewal"'
-   ```
-
-   The start logs `"msg":"legacy renewal of magi1. tokens on"` with the
-   end time. Each renewal of a `magi1.` token logs `"msg":"legacy
-   renewal"` with the subject. After `LINKCHAIN_LEGACY_UNTIL`, linkchain
-   refuses `magi1.` tokens.
-6. After 31 days: set `LINKCHAIN_LEGACY_KEYS` and `LINKCHAIN_LEGACY_UNTIL`
-   to `""` again, apply `deployment.yaml`, and delete the ConfigMap:
-
-   ```sh
-   kubectl -n linkchain delete configmap linkchain-legacy-keys
-   ```
+```sh
+kubectl -n linkchain delete configmap linkchain-legacy-keys --ignore-not-found
+```
 
 Rollback before step 6: send the routes back to the identity pod of Magi.
 `import-magi` did not change the database of Magi.
