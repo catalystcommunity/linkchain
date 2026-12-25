@@ -52,46 +52,25 @@ func (s *Service) Exchange(ctx context.Context, req api.ExchangeRequest) (api.Ex
 		return api.ExchangeResponse{}, s.refuse("", 400, "credential_type_unsupported", "actor_token and actor_token_type are reserved for delegation")
 	}
 
-	// Rule 1: only a credential (aud linkchain) exchanges; never a magi1.
-	// token, and never a token of another audience. The one exception is
-	// the legacy renewal (section 12.3, step 5): with LINKCHAIN_LEGACY_KEYS
-	// and until LINKCHAIN_LEGACY_UNTIL, a magi1. token of an imported
-	// machine renews to a linkchain credential.
-	legacy := strings.HasPrefix(req.SubjectToken, magi1Prefix)
-	var c token.Claims
-	if legacy {
-		if req.Audience != Audience || len(s.cfg.LegacyKeys) == 0 {
-			return api.ExchangeResponse{}, s.refuse("", 400, "credential_type_unsupported", "a magi1. token does not exchange")
-		}
-		if now.After(s.cfg.LegacyUntil) {
-			return api.ExchangeResponse{}, s.refuse("", 400, "credential_type_unsupported", "the renewal of magi1. tokens ended at %s", s.cfg.LegacyUntil.UTC().Format(time.RFC3339))
-		}
-		m, err := verifyMagi1(req.SubjectToken, s.cfg.LegacyKeys, now)
-		if err != nil {
-			return api.ExchangeResponse{}, s.refuse("", 401, "credential_invalid", "magi1. token: %v", err)
-		}
-		if !legacyMachine(m.Sub) {
-			return api.ExchangeResponse{}, s.refuse(m.Sub, 403, "subject_not_permitted", "a magi1. token renews only a runner or inference machine, not %q", m.Sub)
-		}
-		c = token.Claims{Sub: m.Sub, Name: m.Name, Iat: m.Iat, Exp: m.Exp}
-	} else {
-		aud, err := peekAudience(req.SubjectToken)
-		if err != nil {
-			return api.ExchangeResponse{}, s.refuse("", 401, "credential_invalid", "%v", err)
-		}
-		if aud != Audience {
-			return api.ExchangeResponse{}, s.refuse("", 400, "credential_type_unsupported", "the subject_token is a token of the audience %q, not a credential of %s", aud, Audience)
-		}
-		c, err = token.Verify(req.SubjectToken, token.Config{Alg: token.MLDSA44, Issuer: s.cfg.PublicURL, Audience: Audience,
-			Keys: s.mldsaKeys(), Now: s.now})
-		if err != nil {
-			return api.ExchangeResponse{}, s.refuse("", 401, "credential_invalid", "%v", err)
-		}
-		// The leeway of verifiers (section 4.4) is not a longer life: an
-		// expired credential gives nothing.
-		if c.Exp*1000 <= nowMs {
-			return api.ExchangeResponse{}, s.refuse(c.Sub, 401, "credential_invalid", "the credential expired")
-		}
+	// Rule 1: only a credential (aud linkchain) exchanges, never a token of
+	// another audience. A magi1. token of Magi is not a token of linkchain:
+	// it is an invalid credential, as any other token that does not verify.
+	aud, err := peekAudience(req.SubjectToken)
+	if err != nil {
+		return api.ExchangeResponse{}, s.refuse("", 401, "credential_invalid", "%v", err)
+	}
+	if aud != Audience {
+		return api.ExchangeResponse{}, s.refuse("", 400, "credential_type_unsupported", "the subject_token is a token of the audience %q, not a credential of %s", aud, Audience)
+	}
+	c, err := token.Verify(req.SubjectToken, token.Config{Alg: token.MLDSA44, Issuer: s.cfg.PublicURL, Audience: Audience,
+		Keys: s.mldsaKeys(), Now: s.now})
+	if err != nil {
+		return api.ExchangeResponse{}, s.refuse("", 401, "credential_invalid", "%v", err)
+	}
+	// The leeway of verifiers (section 4.4) is not a longer life: an
+	// expired credential gives nothing.
+	if c.Exp*1000 <= nowMs {
+		return api.ExchangeResponse{}, s.refuse(c.Sub, 401, "credential_invalid", "the credential expired")
 	}
 
 	// Rule 2: the subject is not stopped; the session of a person is
@@ -99,7 +78,6 @@ func (s *Service) Exchange(ctx context.Context, req api.ExchangeRequest) (api.Ex
 	person := strings.HasPrefix(c.Sub, "user:")
 	var rec store.Subject
 	var sess store.Session
-	var err error
 	if person {
 		if c.Sid == "" {
 			return api.ExchangeResponse{}, s.refuse(c.Sub, 401, "credential_invalid", "a person's credential has no sid")
@@ -121,11 +99,6 @@ func (s *Service) Exchange(ctx context.Context, req api.ExchangeRequest) (api.Ex
 		}
 		if err != nil {
 			return api.ExchangeResponse{}, err
-		}
-		// A magi1. token renews only a machine that import-magi made. Its
-		// stop time, also the one of Magi, applies as to a credential.
-		if legacy && (rec.Class != store.ClassMachine || rec.CreatedBy != store.ImportedFromMagi) {
-			return api.ExchangeResponse{}, s.refuse(c.Sub, 403, "subject_not_permitted", "%s is not a machine imported from Magi; a magi1. token does not renew it", c.Sub)
 		}
 		if rec.StoppedMs != nil && c.Iat*1000 < *rec.StoppedMs {
 			return api.ExchangeResponse{}, s.refuse(c.Sub, 403, "subject_stopped", "%s is stopped", c.Sub)
@@ -190,7 +163,7 @@ func (s *Service) Exchange(ctx context.Context, req api.ExchangeRequest) (api.Ex
 	}
 
 	if renewal {
-		return s.renew(ctx, c, rec, now, legacy)
+		return s.renew(ctx, c, rec, now)
 	}
 
 	// Rule 5: exp is the earliest of now + max_ttl of the audience, the exp
@@ -223,10 +196,8 @@ func (s *Service) Exchange(ctx context.Context, req api.ExchangeRequest) (api.Ex
 // renew gives a new credential for a verified credential (section 5.4): a
 // machine gets a new life of MachineTTL; a person gets a credential of the
 // same session, whose idle end moves, but never past its max end. The
-// caller has refused a service. A credential carries no scopes. legacy
-// means that the proof was a magi1. token (section 12.3, step 5); its log
-// line has the subject, never the token.
-func (s *Service) renew(ctx context.Context, c token.Claims, rec store.Subject, now time.Time, legacy bool) (api.ExchangeResponse, error) {
+// caller has refused a service. A credential carries no scopes.
+func (s *Service) renew(ctx context.Context, c token.Claims, rec store.Subject, now time.Time) (api.ExchangeResponse, error) {
 	nowMs := now.UnixMilli()
 	strong, err := s.canGetStrong(ctx, c.Sub)
 	if err != nil {
@@ -261,9 +232,6 @@ func (s *Service) renew(ctx context.Context, c token.Claims, rec store.Subject, 
 	tok, err := s.issue(out, s.signing)
 	if err != nil {
 		return api.ExchangeResponse{}, err
-	}
-	if legacy {
-		s.log().Info("legacy renewal", "sub", c.Sub, "class", class, "exp", out.Exp)
 	}
 	s.log().Info("credential renewed", "sub", c.Sub, "class", class, "sid", out.Sid, "exp", out.Exp, "strong", strong)
 	return api.ExchangeResponse{Token: tok, Audience: Audience, Subject: c.Sub, Scope: []string{}, ExpiresMs: uint64(out.Exp) * 1000}, nil

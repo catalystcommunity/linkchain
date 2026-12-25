@@ -8,8 +8,7 @@ import (
 )
 
 // ImportedFromMagi is the created_by of a subject record that import-magi
-// made (docs/design.md section 12.3, step 3). Only a machine record with it
-// renews a magi1. token (section 12.3, step 5).
+// made (docs/design.md section 12.3, step 3).
 const ImportedFromMagi = "import-magi"
 
 // ErrImportCounts means that the rows of linkchain after an import do not

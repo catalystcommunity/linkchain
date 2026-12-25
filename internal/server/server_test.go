@@ -81,10 +81,6 @@ type options struct {
 	// LINKCHAIN_SIGNING_KIDS (for example the EdDSA key of an audience).
 	keys []*token.Key
 	kids map[string]string
-	// legacyKeys and legacyUntil are LINKCHAIN_LEGACY_KEYS and
-	// LINKCHAIN_LEGACY_UNTIL.
-	legacyKeys  []server.LegacyKey
-	legacyUntil time.Time
 }
 
 func setup(t *testing.T) env { return setupWith(t, options{}) }
@@ -125,7 +121,6 @@ func setupWith(t *testing.T, o options) env {
 		Now:          func() time.Time { return time.Now().Add(time.Duration(off.Load()) * time.Millisecond) },
 		Log:          slog.New(slog.NewJSONHandler(logs, nil)),
 		PollInterval: 20 * time.Millisecond,
-		LegacyKeys:   o.legacyKeys, LegacyUntil: o.legacyUntil,
 	})
 	if err != nil {
 		t.Fatal(err)
